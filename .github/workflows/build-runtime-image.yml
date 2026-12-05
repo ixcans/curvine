@@ -75,7 +75,7 @@ jobs:
           echo "build_version=${BUILD_VERSION}" >> $GITHUB_OUTPUT
           
           # Generate image names
-          GHCR_IMAGE="ghcr.io/curvineio/curvine"
+          GHCR_IMAGE="ghcr.io/${{ github.repository_owner }}/curvine"
           DOCKER_IMAGE="curvine/curvine"
           
           echo "ghcr_image=${GHCR_IMAGE}" >> $GITHUB_OUTPUT
@@ -119,15 +119,9 @@ jobs:
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
-          username: ${{ secrets.GHCR_USERNAME }}
-          password: ${{ secrets.PAT_GITHUB_TOKEN }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
       
-      - name: Login to Docker Hub
-        if: needs.prepare.outputs.push_image == 'true'
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          username: curvine
-          password: ${{ secrets.PAT_DOCKERIO_TOKEN }}
       
       - name: Build and push Runtime image for ${{ matrix.arch }}
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -138,7 +132,6 @@ jobs:
           push: ${{ needs.prepare.outputs.push_image == 'true' }}
           tags: |
             ${{ needs.prepare.outputs.ghcr_image }}:${{ needs.prepare.outputs.tag }}-${{ matrix.arch }}
-            ${{ needs.prepare.outputs.docker_image }}:${{ needs.prepare.outputs.tag }}-${{ matrix.arch }}
           cache-from: type=gha,scope=${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=${{ matrix.arch }},ignore-error=true
           shm-size: 2g
@@ -164,14 +157,9 @@ jobs:
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
-          username: ${{ secrets.GHCR_USERNAME }}
-          password: ${{ secrets.PAT_GITHUB_TOKEN }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
       
-      - name: Login to Docker Hub
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          username: curvine
-          password: ${{ secrets.PAT_DOCKERIO_TOKEN }}
       
       - name: Create and push multi-arch manifest for GHCR
         run: |
@@ -185,20 +173,6 @@ jobs:
             docker buildx imagetools create -t ${{ needs.prepare.outputs.ghcr_image }}:latest \
               ${{ needs.prepare.outputs.ghcr_image }}:${{ needs.prepare.outputs.tag }}-amd64 \
               ${{ needs.prepare.outputs.ghcr_image }}:${{ needs.prepare.outputs.tag }}-arm64
-          fi
-      
-      - name: Create and push multi-arch manifest for Docker Hub
-        run: |
-          # Create manifest for version tag
-          docker buildx imagetools create -t ${{ needs.prepare.outputs.docker_image }}:${{ needs.prepare.outputs.tag }} \
-            ${{ needs.prepare.outputs.docker_image }}:${{ needs.prepare.outputs.tag }}-amd64 \
-            ${{ needs.prepare.outputs.docker_image }}:${{ needs.prepare.outputs.tag }}-arm64
-          
-          # Create manifest for latest tag if needed
-          if [ "${{ needs.prepare.outputs.also_latest }}" == "true" ]; then
-            docker buildx imagetools create -t ${{ needs.prepare.outputs.docker_image }}:latest \
-              ${{ needs.prepare.outputs.docker_image }}:${{ needs.prepare.outputs.tag }}-amd64 \
-              ${{ needs.prepare.outputs.docker_image }}:${{ needs.prepare.outputs.tag }}-arm64
           fi
       
       - name: Manifest creation summary
