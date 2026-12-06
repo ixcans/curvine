@@ -1318,6 +1318,14 @@ impl FileSystem<OpendalWriter, OpendalReader> for OpendalFileSystem {
     async fn mkdir(&self, path: &Path, _create_parent: bool) -> FsResult<bool> {
         let object_path = self.get_dir_path(path)?;
 
+        // The root of the mount is the bucket, which always exists: S3 reads `PUT /<bucket>/` as CreateBucket and
+        // answers 409 BucketAlreadyOwnedByYou for an existing one (403 for a key that may not create buckets), which
+        // opendal maps to a retryable ConditionNotMatch, so the journal replay would retry the root mkdir forever
+        // and every export queued behind it would stall.
+        if object_path == "/" {
+            return Ok(false);
+        }
+
         self.with_deadline("create_dir", &object_path, async {
             self.operator
                 .create_dir(&object_path)
