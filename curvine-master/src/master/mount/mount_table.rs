@@ -158,7 +158,15 @@ impl MountTable {
     }
 
     pub fn unprotected_add_mount(&self, info: MountInfo) -> FsResult<()> {
-        info!("add mount: {:?}", info);
+        // The mount's properties carry the bucket's S3 secret: log them with every secret-like value masked.
+        let mut shown = info.clone();
+        for (key, value) in shown.properties.iter_mut() {
+            let key = key.to_ascii_lowercase();
+            if key.contains("secret") || key.contains("password") || key.contains("token") {
+                *value = "***".to_string();
+            }
+        }
+        info!("add mount: {:?}", shown);
 
         let mut inner = self.write_inner()?;
         inner
