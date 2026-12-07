@@ -7,9 +7,11 @@ name: Image scan
 # Syft and scans it with Grype, failing on a fixable High or Critical finding.
 #
 # Where a finding surfaces: the run of this workflow fails (Actions tab), and its
-# job summary lists every finding. Issues are off in this repository, so there is
-# no issue; GitHub's own failure notice for a scheduled run goes to the account
-# that last changed the cron line below.
+# job summary lists every finding. Nobody is told from here: Issues are off in this
+# repository, and a public issue would list unpatched findings. The alert is a
+# private repository's: the engine-scan workflow there scans the image the console
+# pins and opens a private issue assigned to the owner (the console repository's
+# docs/file-systems.md, "Vulnerability scan").
 
 on:
   schedule:
