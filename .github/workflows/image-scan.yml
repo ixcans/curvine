@@ -1,0 +1,103 @@
+name: Image scan
+
+# Daily vulnerability scan of this fork's newest published runtime image
+# (ghcr.io/<owner>/curvine:v<version>-alpha-q<n>, built by build-runtime-image.yml).
+#
+# The image is public, so the scan needs no registry login. It builds an SBOM with
+# Syft and scans it with Grype, failing on a fixable High or Critical finding.
+#
+# Where a finding surfaces: the run of this workflow fails (Actions tab), and its
+# job summary lists every finding. Issues are off in this repository, so there is
+# no issue; GitHub's own failure notice for a scheduled run goes to the account
+# that last changed the cron line below.
+
+on:
+  schedule:
+    - cron: "30 3 * * *" # every day at 03:30 UTC
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "Image tag to scan (empty = the newest v<version>-alpha-q<n> tag)"
+        type: string
+        required: false
+        default: ""
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/image-scan.yml
+
+concurrency:
+  group: image-scan
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - name: Resolve the newest release tag
+        id: resolve
+        env:
+          REPO: ${{ github.repository }}
+          REQUESTED: ${{ inputs.image_tag }}
+        run: |
+          set -euo pipefail
+          repo="${REPO,,}"
+          if [ -n "$REQUESTED" ]; then
+            tag="$REQUESTED"
+          else
+            token="$(curl -fsS "https://ghcr.io/token?scope=repository:${repo}:pull" | jq -r .token)"
+            tags="$(curl -fsS -H "Authorization: Bearer ${token}" "https://ghcr.io/v2/${repo}/tags/list?n=1000" | jq -r '.tags[]')"
+            # The release tags only: the per-architecture tags carry a suffix and `latest` moves.
+            tag="$(printf '%s\n' "$tags" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+-alpha-q[0-9]+$' | sort -V | tail -n 1 || true)"
+            if [ -z "$tag" ]; then
+              echo "::error::no release tag like v<major>.<minor>.<patch>-alpha-q<n> in ghcr.io/${repo} (found: $(printf '%s' "$tags" | tr '\n' ' '))"
+              exit 1
+            fi
+          fi
+          echo "Scanning ghcr.io/${repo}:${tag}"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+  scan:
+    needs: resolve
+    runs-on: ubuntu-latest
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}:${{ needs.resolve.outputs.tag }}
+    steps:
+      # Grype does not allow selecting catalogers, so build an SBOM first and scan that.
+      - name: Build SBOM
+        uses: anchore/sbom-action@3ad7283483fc7af8ff2b4ea19663c2d5ca935e26 # v0.24.2
+        with:
+          image: ${{ env.IMAGE }}
+          output-file: sbom.cdx.json
+          format: cyclonedx-json
+          upload-artifact: false
+
+      - name: Scan SBOM
+        id: scan
+        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
+        with:
+          sbom: sbom.cdx.json
+          fail-build: true
+          output-format: table
+          severity-cutoff: high
+          only-fixed: true
+          by-cve: true
+        env:
+          GRYPE_SORT_BY: severity
+
+      - name: Job summary
+        if: '!cancelled()'
+        run: |
+          {
+            echo "## Vulnerability report"
+            echo "### ${IMAGE}"
+            echo '```'
+            cat "${{ steps.scan.outputs.table }}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
