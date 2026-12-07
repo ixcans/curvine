@@ -14,6 +14,7 @@ RUN --mount=type=cache,sharing=locked,target=/var/cache/dnf \
 FROM epel-base AS runtime-base
 
 RUN --mount=type=cache,sharing=locked,target=/var/cache/dnf \
+    dnf upgrade -y && \
     dnf install -y \
     libaio numactl-libs libuuid openssl-libs \
     python3 procps-ng \
@@ -85,7 +86,7 @@ ENTRYPOINT []
 # Examples:
 #   -p core --ufs opendal-s3 --spdk-rdma                   # Core + S3 + SPDK-RDMA
 #   -p server -p client -p tests --ufs opendal-s3 --spdk   # Bench + SPDK-TCP only
-ARG BUILD_ARGS="-p server -p client -p cli -p fuse -p web --skip-java-sdk --skip-python-sdk --ufs opendal-s3 --ufs opendal-oss --ufs opendal-azblob --ufs opendal-gcs --ufs opendal-hdfs-native --ufs oss-hdfs --spdk-rdma"
+ARG BUILD_ARGS="-p server -p client -p cli -p fuse -p web --skip-java-sdk --skip-python-sdk --ufs opendal-s3 --ufs opendal-oss --ufs opendal-azblob --ufs opendal-gcs --ufs opendal-hdfs-native --spdk-rdma"
 
 # Copy and apply build configurations
 COPY curvine-docker/deploy/config /build-config/config
@@ -176,12 +177,6 @@ RUN ldconfig
 # FDB KV backend; installed in the compile image's /usr/lib64)
 COPY --from=builder /usr/lib64/libfdb_c.so /usr/lib64/
 RUN ldconfig
-
-# Copy JindoSDK from builder stage for OSS-HDFS support
-COPY --from=builder /opt/jindosdk /opt/jindosdk
-
-ENV JINDOSDK_HOME=/opt/jindosdk
-ENV LD_LIBRARY_PATH="${JINDOSDK_HOME}/lib/native:${JINDOSDK_HOME}/lib"
 
 # Create curvine directories
 RUN mkdir -p /app/curvine \

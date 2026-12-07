@@ -205,7 +205,7 @@ jobs:
           echo "**Trigger:** ${{ github.event_name }}" >> $GITHUB_STEP_SUMMARY
           echo "**Components:** curvine-server, curvine-client, curvine-fuse, webui" >> $GITHUB_STEP_SUMMARY
           echo "**Build Strategy:** Native runners for each architecture" >> $GITHUB_STEP_SUMMARY
-          echo "**UFS Support:** S3, OSS, Azure Blob, GCS, HDFS, WebHDFS, OSS-HDFS (JindoSDK)" >> $GITHUB_STEP_SUMMARY
+          echo "**UFS Support:** S3, OSS, Azure Blob, GCS, HDFS" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           
           if [ "${{ needs.prepare.outputs.push_image }}" == "true" ]; then
