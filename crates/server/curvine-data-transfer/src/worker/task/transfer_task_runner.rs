@@ -23,7 +23,8 @@ use curvine_fs_api::{FileSystem, FsKind, Path, Reader, Writer};
 use curvine_model::transfer_failure_message;
 use curvine_model::{
     CreateFileOpts, CreateFileOptsBuilder, FileAllocOpts, FileBlocks, FileStatus, SetAttrOpts,
-    SetAttrOptsBuilder, WorkerTaskProgress, WorkerTaskState, TRANSFER_TEMP_PATH_MARKER,
+    SetAttrOptsBuilder, StorageState, WorkerTaskProgress, WorkerTaskState,
+    TRANSFER_TEMP_PATH_MARKER,
 };
 use curvine_runtime::common::{LocalTime, TimeSpent};
 use curvine_runtime::runtime::{JoinHandle, RpcRuntime};
@@ -641,10 +642,52 @@ impl TransferTaskRunner {
                     Err(FsError::file_exists(path.full_path()))
                 }
             }
-            Ok(_) => Ok(CommitTarget::RenameTemp),
+            Ok(status) => {
+                self.fence_fs_mode_reload(path, &status, source_status)?;
+                Ok(CommitTarget::RenameTemp)
+            }
             Err(FsError::FileNotFound(_)) => Ok(CommitTarget::RenameTemp),
             Err(err) => Err(err),
         }
+    }
+
+    /// A load into an fs-mode mount over an existing file is a reload of an
+    /// exported file whose cache copy was dropped (state Ufs, UFS mtime kept).
+    /// A client write since then made the file state Cv with new blocks, and the
+    /// bucket copy must not replace it. The commit therefore applies only while
+    /// the target is still state Ufs with the mtime of the object just read;
+    /// otherwise it fails and the temp output is discarded.
+    ///
+    /// This runs right before the rename, so a write landing between this check
+    /// and the rename is not fenced: that needs a precondition on the master's
+    /// rename.
+    fn fence_fs_mode_reload(
+        &self,
+        path: &Path,
+        target: &FileStatus,
+        source: &FileStatus,
+    ) -> FsResult<()> {
+        if !self.task.info.job.mount_info.is_fs_mode() {
+            return Ok(());
+        }
+        let from_ufs = Path::from_str(&self.task.info.source_path)
+            .map(|source_path| !source_path.is_cv())
+            .unwrap_or(false);
+        if !from_ufs {
+            return Ok(());
+        }
+        let policy = &target.storage_policy;
+        if policy.state == StorageState::Ufs && policy.ufs_mtime == source.mtime {
+            return Ok(());
+        }
+        err_box!(
+            "Reload of {} abandoned: the file changed since the reload was queued \
+             (state {:?}, ufs mtime {} vs object mtime {})",
+            path.full_path(),
+            policy.state,
+            policy.ufs_mtime,
+            source.mtime
+        )
     }
 
     fn is_committed_transfer_output(
@@ -1060,10 +1103,18 @@ impl TransferTaskRunner {
                 return self.finish_canceled().await;
             }
             let overwrite = self.task.info.job.overwrite.unwrap_or(false);
-            match self
+            let commit_target = match self
                 .validate_cv_commit_target(target_path, initial_source, overwrite)
-                .await?
+                .await
             {
+                Ok(commit_target) => commit_target,
+                Err(err) => {
+                    self.remove_fanout_output(&sink, &write_path, target_path)
+                        .await;
+                    return Err(err);
+                }
+            };
+            match commit_target {
                 CommitTarget::RenameTemp => {
                     sink.publish(&write_path, target_path).await?;
                 }

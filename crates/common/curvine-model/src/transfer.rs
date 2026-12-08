@@ -29,8 +29,19 @@ pub const TRANSFER_TEMP_PATH_MARKER: &str = ".curvine-transfer-tmp-";
 /// every delete-while-replaying into a failed entry.
 pub const SOURCE_NOT_FOUND_MARKER: &str = "source file not found:";
 
+/// Whether `path` names a transfer's own temp output: its last component is
+/// `<target name>` + [`TRANSFER_TEMP_PATH_MARKER`] + `<job>-<run>-<task>-<attempt>`,
+/// where the task id contains `_task_` and the attempt is a number. A name that
+/// merely contains the marker is an ordinary file.
 pub fn is_transfer_temp_path(path: &str) -> bool {
-    path.contains(TRANSFER_TEMP_PATH_MARKER)
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let Some((_, suffix)) = name.split_once(TRANSFER_TEMP_PATH_MARKER) else {
+        return false;
+    };
+    let Some((rest, attempt)) = suffix.rsplit_once('-') else {
+        return false;
+    };
+    !attempt.is_empty() && attempt.bytes().all(|b| b.is_ascii_digit()) && rest.contains("_task_")
 }
 
 #[derive(
@@ -566,8 +577,30 @@ impl TransferTenantSummary {
 
 #[cfg(test)]
 mod tests {
-    use super::{transfer_failure_message, TransferCommand, TransferKind, SOURCE_NOT_FOUND_MARKER};
+    use super::{
+        is_transfer_temp_path, transfer_failure_message, TransferCommand, TransferKind,
+        SOURCE_NOT_FOUND_MARKER, TRANSFER_TEMP_PATH_MARKER,
+    };
     use curvine_error::FsError;
+
+    #[test]
+    fn only_a_transfers_own_temp_output_is_a_temp_path() {
+        let own = format!(
+            "/mnt/db/a.parquet{}job_1-3-job_1_task_0-0",
+            TRANSFER_TEMP_PATH_MARKER
+        );
+        assert!(is_transfer_temp_path(&own));
+        // A user file that merely carries the marker is an ordinary file.
+        assert!(!is_transfer_temp_path(&format!(
+            "/mnt/db/x{}notes",
+            TRANSFER_TEMP_PATH_MARKER
+        )));
+        assert!(!is_transfer_temp_path(&format!(
+            "/mnt{}dir/file",
+            TRANSFER_TEMP_PATH_MARKER
+        )));
+        assert!(!is_transfer_temp_path("/mnt/db/a.parquet"));
+    }
 
     /// The master's journal replay skips a failed export whose message carries
     /// this marker (a source deleted after the entry was applied). A reworded
