@@ -186,6 +186,14 @@ pub struct WorkerConf {
     pub io_timeout: String,
     pub io_close_idle: bool,
 
+    /// How long a worker that received SIGTERM or ctrl-c waits for its open
+    /// write streams to finish before it unregisters and exits. From the
+    /// signal on the worker refuses new write streams (reads keep being
+    /// served) and tells the master it is draining, so the master places no
+    /// new blocks on it. Keep it below the termination grace period of the
+    /// process supervisor; `0` skips the wait.
+    pub drain_timeout: String,
+
     pub scheduler_threads: usize,
 
     pub log: LogConf,
@@ -295,6 +303,7 @@ pub struct WorkerConf {
 }
 
 impl WorkerConf {
+    const DEFAULT_DRAIN_TIMEOUT_MS: u64 = 40_000;
     const MAX_FOLLOWER_REPORT_QUEUE_OPS: usize = 4096;
     const MAX_FOLLOWER_REPORT_QUEUE_BYTES: usize = 1024 * 1024 * 1024;
     const MAX_FOLLOWER_REPORT_PEER_QUEUES: usize = 32;
@@ -305,6 +314,12 @@ impl WorkerConf {
     pub fn io_slow_us(&self) -> u64 {
         let dur = DurationUnit::from_str(&self.io_slow_threshold).unwrap();
         dur.as_millis() * 1000
+    }
+
+    pub fn drain_timeout_ms(&self) -> u64 {
+        DurationUnit::from_str(&self.drain_timeout)
+            .map(|dur| dur.as_millis())
+            .unwrap_or(Self::DEFAULT_DRAIN_TIMEOUT_MS)
     }
 
     pub fn io_timeout_ms(&self) -> u64 {
@@ -412,6 +427,7 @@ impl Default for WorkerConf {
             transfer_blocking_threads: Utils::worker_threads(64),
             io_timeout: "10m".to_string(),
             io_close_idle: false,
+            drain_timeout: "40s".to_string(),
 
             scheduler_threads: 2,
             log: LogConf {
@@ -465,6 +481,18 @@ mod tests {
     #[test]
     fn free_ratio_defaults_to_zero() {
         assert_eq!(WorkerConf::default().free_ratio, 0.0);
+    }
+
+    #[test]
+    fn drain_timeout_defaults_to_40s_and_parses_overrides() {
+        let mut conf = WorkerConf::default();
+        assert_eq!(conf.drain_timeout_ms(), 40_000);
+        conf.drain_timeout = "5s".to_string();
+        assert_eq!(conf.drain_timeout_ms(), 5_000);
+        conf.drain_timeout = "0".to_string();
+        assert_eq!(conf.drain_timeout_ms(), 0);
+        conf.drain_timeout = "not a duration".to_string();
+        assert_eq!(conf.drain_timeout_ms(), 40_000);
     }
 
     #[test]

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::block::BlockWriter;
+use crate::block::{plan_open_retry, replacement_usable, BlockWriter};
 use crate::file::{FsClient, FsContext};
 use curvine_core_error::{err_box, try_option, try_option_mut};
 use curvine_error::FsError;
@@ -466,6 +466,89 @@ impl FsWriterBase {
         }
     }
 
+    /// Opens the replicas of a block the master just allocated, which is the
+    /// last entry of `file_blocks` and has not received a byte.
+    ///
+    /// A replica that is draining for a planned stop, unreachable or too slow
+    /// does not fail the write: the block is given back, the master allocates
+    /// another one on other workers (the refusing worker is left out of this
+    /// request only, so a restart that is over in seconds does not shrink the
+    /// client's choice of workers for the next ten minutes), and the open is
+    /// tried again, up to `MAX_OPEN_ATTEMPTS` times. Never fewer replicas
+    /// than the first allocation had, and never in the middle of a block:
+    /// the client does not keep the chunks a block already took.
+    async fn open_new_block(&mut self, mut lb: LocatedBlock) -> FsResult<BlockWriter> {
+        let replicas = lb.locs.len();
+        let mut refused: Vec<u32> = Vec::new();
+        let mut attempt = 1;
+        loop {
+            let failure = match BlockWriter::open(
+                self.fs_context.clone(),
+                lb.clone(),
+                0,
+                self.file_blocks.status.block_size,
+            )
+            .await
+            {
+                Ok(writer) => return Ok(writer),
+                Err(failure) => failure,
+            };
+            let Some(worker_id) = plan_open_retry(attempt, &failure) else {
+                return Err(failure.error);
+            };
+            let error = failure.error;
+            refused.push(worker_id);
+
+            let Some(given_back) = self.file_blocks.pop_last_block(lb.id) else {
+                return Err(error);
+            };
+            warn!(
+                "block {} of {} was refused by worker {} ({}), asking for another block (attempt {} of {})",
+                lb.id,
+                self.path,
+                worker_id,
+                error,
+                attempt + 1,
+                crate::block::MAX_OPEN_ATTEMPTS
+            );
+            let replacement = self
+                .fs_client
+                .replace_unwritten_block_by_id(
+                    &self.path,
+                    self.file_blocks.status.id,
+                    self.len,
+                    self.file_blocks.last_block(),
+                    lb.id,
+                    refused.clone(),
+                )
+                .await;
+            match replacement {
+                Ok(next) if replacement_usable(lb.id, replicas, &next) => {
+                    self.file_blocks.add_block(next.clone())?;
+                    lb = next;
+                    attempt += 1;
+                }
+                Ok(next) => {
+                    // The master kept the block, or has no room for all the
+                    // replicas elsewhere. Keep the file's block list as the
+                    // master has it and report the original failure.
+                    let keep = if next.id == given_back.id {
+                        given_back
+                    } else {
+                        next
+                    };
+                    self.file_blocks.add_block(keep)?;
+                    return Err(error);
+                }
+                Err(e) => {
+                    warn!("could not replace block {} of {}: {}", lb.id, self.path, e);
+                    self.file_blocks.add_block(given_back)?;
+                    return Err(error);
+                }
+            }
+        }
+    }
+
     async fn get_writer(&mut self) -> FsResult<&mut BlockWriter> {
         match &mut self.cur_writer {
             Some(v) if v.has_remaining() => (),
@@ -517,13 +600,7 @@ impl FsWriterBase {
                         // CreateFile/OpenFile, skipping the AddBlock RPC.
                         let lb = try_option!(self.first_block.take());
                         self.file_blocks.add_block(lb.clone())?;
-                        let writer = BlockWriter::new(
-                            self.fs_context.clone(),
-                            lb,
-                            0,
-                            self.file_blocks.status.block_size,
-                        )
-                        .await?;
+                        let writer = self.open_new_block(lb).await?;
 
                         self.cur_writer.replace(writer);
                     }
@@ -551,13 +628,7 @@ impl FsWriterBase {
                             }
                         };
                         self.file_blocks.add_block(lb.clone())?;
-                        let writer = BlockWriter::new(
-                            self.fs_context.clone(),
-                            lb.clone(),
-                            0,
-                            self.file_blocks.status.block_size,
-                        )
-                        .await?;
+                        let writer = self.open_new_block(lb).await?;
 
                         self.cur_writer.replace(writer);
                     }

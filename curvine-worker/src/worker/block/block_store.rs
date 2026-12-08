@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::worker::block::{BlockMeta, BlockState};
+use crate::worker::block::{BlockMeta, BlockState, WriteDrain, WriteTicket};
 use crate::worker::storage::{
     BlockChecksum, BlockDataset, BlockLayout, BlockReadContext, BlockTruncated, BlockWriteContext,
     ChecksumVerify, Dataset,
@@ -51,6 +51,9 @@ pub(crate) struct BlockWriteLease {
     uses: Arc<Vec<Mutex<HashMap<i64, BlockUse>>>>,
     block_id: i64,
     replication: bool,
+    /// Counts this stream as open for the planned-stop drain. Only ordinary
+    /// client writers are counted.
+    _ticket: Option<WriteTicket>,
 }
 
 impl Drop for BlockWriteLease {
@@ -110,6 +113,8 @@ pub struct BlockStore {
     block_locks: Arc<Vec<Mutex<()>>>,
     uses: Arc<Vec<Mutex<HashMap<i64, BlockUse>>>>,
     replication_owner: Option<String>,
+    /// Open write streams and the planned-stop state, shared by every clone.
+    drain: Arc<WriteDrain>,
     /// Blocks whose read failed a chunk CRC or found the file truncated,
     /// waiting to be re-checked, with the number of re-checks that already
     /// failed with an error.
@@ -137,6 +142,7 @@ impl BlockStore {
                     .collect(),
             ),
             replication_owner: None,
+            drain: Arc::new(WriteDrain::default()),
             block_locks: Arc::new((0..BLOCK_LOCK_STRIPES).map(|_| Mutex::new(())).collect()),
             corrupt_blocks: Arc::new(DashMap::new()),
             fenced_blocks: Arc::new(DashSet::new()),
@@ -161,6 +167,7 @@ impl BlockStore {
                     .collect(),
             ),
             replication_owner: None,
+            drain: Arc::new(WriteDrain::default()),
             block_locks: Arc::new((0..BLOCK_LOCK_STRIPES).map(|_| Mutex::new(())).collect()),
             corrupt_blocks: Arc::new(DashMap::new()),
             fenced_blocks: Arc::new(DashSet::new()),
@@ -179,6 +186,26 @@ impl BlockStore {
     pub(crate) fn set_force_transient_abort_failure_for_test(&self, enabled: bool) {
         self.force_transient_abort_failure
             .store(enabled, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Starts the planned-stop drain: from now on `is_draining` is true and
+    /// a writer that took a lease must give it back and refuse the stream.
+    pub fn start_drain(&self) {
+        self.drain.start_drain();
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.drain.is_draining()
+    }
+
+    /// Client write streams that hold a lease right now.
+    pub fn open_write_streams(&self) -> usize {
+        self.drain.open_streams()
+    }
+
+    /// Waits until no client write stream is open; false when `timeout` passes first.
+    pub fn wait_write_streams_idle(&self, timeout: Duration) -> bool {
+        self.drain.wait_idle(timeout)
     }
 
     fn block_uses(&self, block_id: i64) -> &Mutex<HashMap<i64, BlockUse>> {
@@ -207,6 +234,7 @@ impl BlockStore {
             uses: self.uses.clone(),
             block_id,
             replication: false,
+            _ticket: Some(self.drain.enter()),
         }))
     }
 
@@ -230,6 +258,7 @@ impl BlockStore {
                 uses: self.uses.clone(),
                 block_id,
                 replication: true,
+                _ticket: None,
             },
         ))
     }

@@ -30,7 +30,7 @@ use crate::master::meta::{
 };
 
 use crate::master::fs::state::{monotonic_ms, ClientSession, SessionHeartbeat, SessionMap};
-use crate::master::fs::worker_manager::WorkerManager;
+use crate::master::fs::worker_manager::{SettleEntry, WorkerManager};
 use crate::master::fs::{DeleteResult, PurgeStop};
 use crate::master::meta::parse_glob_pattern;
 use crate::master::meta::store::OwnerKind;
@@ -1677,11 +1677,50 @@ impl MasterFilesystem {
         file_len: i64,
         last_block: Option<ExtendedBlock>,
     ) -> FsResult<LocatedBlock> {
+        self.add_block_releasing(
+            path,
+            inode_id,
+            client_addr,
+            commit_blocks,
+            exclude_workers,
+            file_len,
+            last_block,
+            None,
+        )
+    }
+
+    /// `add_block`, which first drops `release_block_id` from the file when it
+    /// is still the file's unwritten last block (empty, never committed). A
+    /// writer whose replicas refused the block asks for another one this way:
+    /// without the release, the file's next block is the one it has already
+    /// been handed, with the same workers. A block that was written, committed
+    /// or is not the last one stays, and the call answers like `add_block`.
+    ///
+    /// The release is not tied to the writer that allocated the block: a
+    /// second writer that was handed the same pending block meanwhile (it
+    /// shares the file's next block) loses it and fails its own open.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_block_releasing<T: AsRef<str>>(
+        &self,
+        path: T,
+        inode_id: Option<i64>,
+        client_addr: ClientAddress,
+        commit_blocks: Vec<CommitBlock>,
+        exclude_workers: Vec<u32>,
+        file_len: i64,
+        last_block: Option<ExtendedBlock>,
+        release_block_id: Option<i64>,
+    ) -> FsResult<LocatedBlock> {
         let path = path.as_ref();
         let mut fs_dir = self.fs_dir.write();
-        let inode = Self::resolve_file_inode(&fs_dir, path, inode_id)?;
-        let file = inode.as_file_ref()?;
+        let mut inode = Self::resolve_file_inode(&fs_dir, path, inode_id)?;
         self.forget_pre_alloc(commit_blocks.iter().map(|v| v.block_id));
+
+        let released = match release_block_id {
+            Some(id) => inode.as_file_mut()?.release_unwritten_block(id),
+            None => None,
+        };
+        let file = inode.as_file_ref()?;
 
         // File allows concurrent writes, 'previous' is the previous block,
         // need to check if the next block has already been allocated。
@@ -1705,7 +1744,7 @@ impl MasterFilesystem {
             return self.create_locate_block(path, extend_block, &locs);
         }
 
-        self.allocate_block(
+        let allocated = self.allocate_block(
             &mut fs_dir,
             path,
             inode,
@@ -1713,7 +1752,37 @@ impl MasterFilesystem {
             commit_blocks,
             exclude_workers,
             file_len,
-        )
+        );
+        let Some(released) = released else {
+            return allocated;
+        };
+        match allocated {
+            Ok(located) => {
+                // The released block never held a byte: hand back exactly the
+                // space it reserved on its workers.
+                self.forget_pre_alloc([released.id]);
+                drop(fs_dir);
+                let settles: Vec<SettleEntry> = released
+                    .locs
+                    .iter()
+                    .flatten()
+                    .map(|loc| (released.id, 0, loc.worker_id))
+                    .collect();
+                self.worker_manager
+                    .write()
+                    .settle_committed_blocks(&settles);
+                Ok(located)
+            }
+            Err(e) => {
+                // Nothing was allocated: the file keeps the block it had.
+                if let Ok(mut inode) = Self::resolve_file_inode(&fs_dir, path, inode_id) {
+                    if let Ok(file) = inode.as_file_mut() {
+                        file.blocks.push(released);
+                    }
+                }
+                Err(e)
+            }
+        }
     }
 
     /// Chooses workers and appends a new block; the caller holds `fs_dir`.
@@ -7236,6 +7305,187 @@ mod tests {
                 .scheduled_bytes,
             created.block_size + 4096
         );
+    }
+
+    fn two_worker_fs(name: &str) -> MasterFilesystem {
+        let fs = test_fs(name);
+        let capacity = 1 << 40;
+        for id in [1, 2] {
+            fs.add_test_worker(worker_with_status(
+                id,
+                WorkerStatus::Live,
+                capacity,
+                capacity,
+            ));
+        }
+        fs
+    }
+
+    fn worker_ids(block: &LocatedBlock) -> Vec<u32> {
+        block.locs.iter().map(|w| w.worker_id).collect()
+    }
+
+    fn scheduled(fs: &MasterFilesystem, worker_id: u32) -> i64 {
+        fs.worker_manager
+            .read()
+            .get_worker(worker_id)
+            .unwrap()
+            .scheduled_bytes
+    }
+
+    // A writer whose replicas refused the block asks for another one and names
+    // the block it gives back: the file keeps one block, on other workers, and
+    // the refused workers get their reservation back.
+    #[test]
+    fn add_block_releasing_replaces_the_unwritten_last_block() {
+        let fs = two_worker_fs("add-block-release");
+        fs.create("/rel/a.log", true).unwrap();
+        let client = ClientAddress::default();
+        let first = fs
+            .add_block("/rel/a.log", None, client.clone(), vec![], vec![], 0, None)
+            .unwrap();
+        let refused = worker_ids(&first);
+        assert_eq!(refused.len(), 1);
+
+        let second = fs
+            .add_block_releasing(
+                "/rel/a.log",
+                None,
+                client.clone(),
+                vec![],
+                refused.clone(),
+                0,
+                None,
+                Some(first.block.id),
+            )
+            .unwrap();
+
+        assert_ne!(second.block.id, first.block.id);
+        assert!(worker_ids(&second).iter().all(|w| !refused.contains(w)));
+        assert_eq!(
+            scheduled(&fs, refused[0]),
+            0,
+            "refused worker keeps no credit"
+        );
+        // The first block is gone: the file's first block is the new one.
+        let again = fs
+            .add_block("/rel/a.log", None, client, vec![], vec![], 0, None)
+            .unwrap();
+        assert_eq!(again.block.id, second.block.id);
+    }
+
+    // A worker that reported it is draining takes no new block while its
+    // replicas stay readable; a fresh registration clears the flag.
+    #[test]
+    fn a_draining_worker_gets_no_new_block_but_stays_readable() {
+        let fs = two_worker_fs("draining-worker");
+        fs.create("/drain/a.log", true).unwrap();
+        let client = ClientAddress::default();
+        let first = fs
+            .add_block(
+                "/drain/a.log",
+                None,
+                client.clone(),
+                vec![],
+                vec![],
+                0,
+                None,
+            )
+            .unwrap();
+        let holder = worker_ids(&first)[0];
+        let other = if holder == 1 { 2 } else { 1 };
+
+        fs.worker_manager.write().mark_draining(holder);
+
+        // Placement skips it, without any exclusion from the client.
+        fs.create("/drain/b.log", true).unwrap();
+        let block = fs
+            .add_block("/drain/b.log", None, client, vec![], vec![], 0, None)
+            .unwrap();
+        assert_eq!(worker_ids(&block), vec![other]);
+
+        // Readers still get its replicas: it is live.
+        let wm = fs.worker_manager.read();
+        let draining = wm.get_worker(holder).unwrap();
+        assert!(draining.draining);
+        assert!(draining.is_live());
+        let located = wm
+            .create_locate_block(
+                "/drain/a.log",
+                first.block.clone(),
+                &[BlockLocation::with_id(holder)],
+            )
+            .unwrap();
+        assert_eq!(worker_ids(&located), vec![holder]);
+    }
+
+    // Only the unwritten last block can be released; any other id answers like
+    // a plain add_block.
+    #[test]
+    fn add_block_releasing_keeps_a_block_that_is_not_the_unwritten_tail() {
+        let fs = two_worker_fs("add-block-release-keep");
+        fs.create("/rel/b.log", true).unwrap();
+        let client = ClientAddress::default();
+        let first = fs
+            .add_block("/rel/b.log", None, client.clone(), vec![], vec![], 0, None)
+            .unwrap();
+        let mut commit = CommitBlock::from(&first);
+        commit.block_len = 4096;
+        let second = fs
+            .add_block(
+                "/rel/b.log",
+                None,
+                client.clone(),
+                vec![commit],
+                vec![],
+                4096,
+                Some(first.block.clone()),
+            )
+            .unwrap();
+
+        // First block is committed and not the tail: release is ignored and
+        // the pending tail is handed out again.
+        let reused = fs
+            .add_block_releasing(
+                "/rel/b.log",
+                None,
+                client,
+                vec![],
+                vec![],
+                4096,
+                Some(first.block.clone()),
+                Some(first.block.id),
+            )
+            .unwrap();
+        assert_eq!(reused.block.id, second.block.id);
+    }
+
+    // When no other worker can take the block, the file keeps the block it had.
+    #[test]
+    fn add_block_releasing_restores_the_block_when_allocation_fails() {
+        let fs = two_worker_fs("add-block-release-fail");
+        fs.create("/rel/c.log", true).unwrap();
+        let client = ClientAddress::default();
+        let first = fs
+            .add_block("/rel/c.log", None, client.clone(), vec![], vec![], 0, None)
+            .unwrap();
+
+        let res = fs.add_block_releasing(
+            "/rel/c.log",
+            None,
+            client.clone(),
+            vec![],
+            vec![1, 2],
+            0,
+            None,
+            Some(first.block.id),
+        );
+        assert!(res.is_err());
+
+        let again = fs
+            .add_block("/rel/c.log", None, client, vec![], vec![], 0, None)
+            .unwrap();
+        assert_eq!(again.block.id, first.block.id);
     }
 
     // Journal enabled in testing mode: entries stay on the writer's channel and

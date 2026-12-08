@@ -746,7 +746,7 @@ impl MasterHandler {
             .collect();
 
         let last_block = req.last_block.map(ProtoUtils::extend_block_from_pb);
-        let located_block = self.fs.add_block(
+        let located_block = self.fs.add_block_releasing(
             path,
             req.inode_id,
             client_addr,
@@ -754,6 +754,7 @@ impl MasterHandler {
             req.exclude_workers,
             req.file_len,
             last_block,
+            req.release_block_id,
         )?;
         let rep_header = ProtoUtils::located_block_to_pb(located_block);
         ctx.response(rep_header)
@@ -1285,6 +1286,7 @@ impl MasterHandler {
                 }
             }
         }
+        let draining = header.draining.unwrap_or(false);
         let cmds = wm.heartbeat(
             &header.cluster_id,
             status,
@@ -1297,6 +1299,11 @@ impl MasterHandler {
             storages,
             header.component_info,
         )?;
+        // Registration rebuilds the worker record, which clears the flag. A
+        // worker that is draining says so on every heartbeat of the drain.
+        if draining && status == HeartbeatStatus::Running {
+            wm.mark_draining(worker_id);
+        }
         #[cfg(test)]
         read_cache_tests::heartbeat_hook(&fs, 1);
         if enabled {

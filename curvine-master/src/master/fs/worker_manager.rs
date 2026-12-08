@@ -645,6 +645,19 @@ impl WorkerManager {
         self.worker_map.workers.insert(worker.worker_id(), worker);
     }
 
+    /// Stops placing new blocks on a worker that reported it is draining.
+    /// Unlike a decommission, replicas on it stay readable. The flag lives on
+    /// the worker record, so the next registration or heartbeat without it
+    /// clears it, and a restarted worker comes back as an ordinary one.
+    pub fn mark_draining(&mut self, worker_id: u32) {
+        if let Some(worker) = self.worker_map.workers.get_mut(&worker_id) {
+            if !worker.draining {
+                info!("Worker draining: {}", worker.address);
+            }
+            worker.draining = true;
+        }
+    }
+
     pub fn add_dcm(&mut self, list: Vec<String>) -> Vec<String> {
         let hosts: BTreeSet<String> = list.into_iter().collect();
         let mut res = vec![];

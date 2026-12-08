@@ -76,6 +76,7 @@ pub enum ErrorKind {
     SnapshotNotReady = 37,
     Encode = 38,
     Decode = 39,
+    WorkerDraining = 40,
 
     #[num_enum(default)]
     Common = 10000,
@@ -208,6 +209,12 @@ pub enum FsError {
     // The server has no local filesystem path for this block (e.g. SPDK bdev).
     #[error("{0}")]
     NoLocalPath(ErrorImpl<StringError>),
+
+    // The worker is shutting down: it finishes the write streams it has and
+    // refuses new ones. Nothing was written, so the caller may open the block
+    // on another worker.
+    #[error("{0}")]
+    WorkerDraining(ErrorImpl<StringError>),
 
     // Job not found
     #[error("{0}")]
@@ -422,6 +429,10 @@ impl FsError {
         Self::NoAvailableWorker(ErrorImpl::with_source(msg.into().into()))
     }
 
+    pub fn worker_draining(msg: impl Into<String>) -> Self {
+        Self::WorkerDraining(ErrorImpl::with_source(msg.into().into()))
+    }
+
     pub fn is_pipeline_error(&self) -> bool {
         matches!(self, FsError::Pipeline(_))
     }
@@ -487,6 +498,7 @@ impl FsError {
             FsError::MinReplicasNotMet(_) => ErrorKind::MinReplicasNotMet,
             FsError::NoAvailableWorker(_) => ErrorKind::NoAvailableWorker,
             FsError::NoLocalPath(_) => ErrorKind::NoLocalPath,
+            FsError::WorkerDraining(_) => ErrorKind::WorkerDraining,
             FsError::JobNotFound(_) => ErrorKind::JobNotFound,
             FsError::TransferOverloaded(_) => ErrorKind::TransferOverloaded,
             FsError::TransferStoreUnavailable(_) => ErrorKind::TransferStoreUnavailable,
@@ -638,6 +650,7 @@ impl ErrorExt for FsError {
             FsError::MinReplicasNotMet(e) => FsError::MinReplicasNotMet(e.ctx(ctx)),
             FsError::NoAvailableWorker(e) => FsError::NoAvailableWorker(e.ctx(ctx)),
             FsError::NoLocalPath(e) => FsError::NoLocalPath(e.ctx(ctx)),
+            FsError::WorkerDraining(e) => FsError::WorkerDraining(e.ctx(ctx)),
             FsError::JobNotFound(e) => FsError::JobNotFound(e.ctx(ctx)),
             FsError::TransferOverloaded(e) => FsError::TransferOverloaded(e.ctx(ctx)),
             FsError::TransferStoreUnavailable(e) => FsError::TransferStoreUnavailable(e.ctx(ctx)),
@@ -683,6 +696,7 @@ impl ErrorExt for FsError {
             FsError::MinReplicasNotMet(e) => e.encode(ErrorKind::MinReplicasNotMet),
             FsError::NoAvailableWorker(e) => e.encode(ErrorKind::NoAvailableWorker),
             FsError::NoLocalPath(e) => e.encode(ErrorKind::NoLocalPath),
+            FsError::WorkerDraining(e) => e.encode(ErrorKind::WorkerDraining),
             FsError::JobNotFound(e) => e.encode(ErrorKind::JobNotFound),
             FsError::TransferOverloaded(e) => e.encode(ErrorKind::TransferOverloaded),
             FsError::TransferStoreUnavailable(e) => e.encode(ErrorKind::TransferStoreUnavailable),
@@ -731,6 +745,7 @@ impl ErrorExt for FsError {
             ErrorKind::MinReplicasNotMet => FsError::MinReplicasNotMet(de.into_string()),
             ErrorKind::NoAvailableWorker => FsError::NoAvailableWorker(de.into_string()),
             ErrorKind::NoLocalPath => FsError::NoLocalPath(de.into_string()),
+            ErrorKind::WorkerDraining => FsError::WorkerDraining(de.into_string()),
             ErrorKind::JobNotFound => FsError::JobNotFound(de.into_string()),
             ErrorKind::TransferOverloaded => FsError::TransferOverloaded(de.into_string()),
             ErrorKind::TransferStoreUnavailable => {
@@ -846,6 +861,20 @@ mod tests {
         let decoded = FsError::decode(bytes);
         assert!(matches!(decoded.kind(), ErrorKind::NoAvailableWorker));
         assert!(matches!(decoded, FsError::NoAvailableWorker(_)));
+    }
+
+    #[test]
+    pub fn worker_draining_error_kind_test() {
+        let error = FsError::worker_draining("worker is draining");
+
+        assert!(matches!(error.kind(), ErrorKind::WorkerDraining));
+        assert!(matches!(error, FsError::WorkerDraining(_)));
+
+        // Round-trips across RPC encode/decode without collapsing into Common.
+        let bytes = error.encode();
+        let decoded = FsError::decode(bytes);
+        assert!(matches!(decoded.kind(), ErrorKind::WorkerDraining));
+        assert!(matches!(decoded, FsError::WorkerDraining(_)));
     }
 
     #[test]

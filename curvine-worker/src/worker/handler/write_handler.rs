@@ -216,6 +216,16 @@ impl WriteHandler {
             return err_box!("previous write lease is still active");
         }
         let lease = self.store.ordinary_write_lease(context.block.id)?;
+        // The lease already counts this stream, so a drain that starts now
+        // either waits for it or is seen here. Nothing was written: the client
+        // may open the block on another worker.
+        if self.store.is_draining() {
+            drop(lease);
+            return Err(FsError::worker_draining(format!(
+                "worker is shutting down and takes no new write streams, block {}",
+                context.block.id
+            )));
+        }
         self.is_commit = false;
         self.pending_abort = None;
         self.aborted = false;
@@ -3460,6 +3470,50 @@ mod tests {
             .seq_id(seq_id)
             .proto_header(req)
             .build()
+    }
+
+    // A worker that is draining for a planned stop opens no new write stream: the
+    // client gets the typed, retryable error and nothing stays counted or leased.
+    // A stream opened before the drain is still counted, and the drain waits for it.
+    #[test]
+    fn open_during_a_drain_is_refused_with_the_draining_error() -> FsResult<()> {
+        let block_size = 256_i64;
+        let store = create_test_store("drain-refuses-open")?;
+        let first = ExtendedBlock::new(1, block_size, StorageType::Mem, FileType::File);
+        let second = ExtendedBlock::new(2, block_size, StorageType::Mem, FileType::File);
+
+        let mut open_handler = WriteHandler::new(store.clone(), "test".to_string())?;
+        open_handler.open(&write_block_msg(RequestStatus::Open, &first, block_size, 0))?;
+        assert_eq!(store.open_write_streams(), 1);
+
+        store.start_drain();
+        assert!(!store.wait_write_streams_idle(std::time::Duration::ZERO));
+
+        let mut late_handler = WriteHandler::new(store.clone(), "test".to_string())?;
+        let err = late_handler
+            .open(&write_block_msg(
+                RequestStatus::Open,
+                &second,
+                block_size,
+                0,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(err, FsError::WorkerDraining(_)),
+            "expected the draining error, got: {err}"
+        );
+        assert_eq!(
+            store.open_write_streams(),
+            1,
+            "the refused stream is not counted"
+        );
+        assert!(late_handler.lease.is_none());
+
+        // The open stream finishes and the drain is done.
+        drop(open_handler);
+        assert_eq!(store.open_write_streams(), 0);
+        assert!(store.wait_write_streams_idle(std::time::Duration::ZERO));
+        Ok(())
     }
 
     // A Complete header naming another Writing block of the same length must

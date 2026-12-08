@@ -108,6 +108,11 @@ message WorkerHeartbeatRequest {
     optional bool transfer_task_types_explicit = 20;
     // Supports optional results on transfer task reports and queries.
     optional bool transfer_task_result = 39 [default = false];
+    // The worker received a stop signal and is finishing its open write
+    // streams before it unregisters. The master stops placing new blocks on
+    // it, while reads keep being served. Sent on every heartbeat of the drain;
+    // a worker that registers again starts without it.
+    optional bool draining = 40 [default = false];
 
     // Structured version/protocol metadata reported by the worker on the
     // reserved 1000+ cross-cutting range. Legacy workers omit this field and

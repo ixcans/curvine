@@ -31,6 +31,7 @@ use curvine_net::net::NodeAddr;
 use curvine_proto::*;
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use curvine_sys::version;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -65,6 +66,10 @@ pub struct MasterClient {
     transfer_capabilities: TransferWorkerCapabilities,
     runtime: Arc<Runtime>,
     peer_fanout: Option<Arc<WorkerPeerFanout>>,
+    /// Set when the worker starts its planned-stop drain. Every heartbeat from
+    /// then on says so, so the master keeps placing no new blocks on this
+    /// worker. Shared by every clone, so the heartbeat task sees it too.
+    draining: Arc<AtomicBool>,
 }
 
 #[derive(Clone)]
@@ -147,7 +152,13 @@ impl MasterClient {
             transfer_capabilities: TransferWorkerCapabilities::with_task_types(transfer_task_types),
             runtime,
             peer_fanout,
+            draining: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Marks this worker as draining: its heartbeats carry the flag from now on.
+    pub fn start_drain(&self) {
+        self.draining.store(true, Ordering::SeqCst);
     }
 
     // Send a heartbeat request, including registration, heartbeat, and offline.
@@ -192,6 +203,7 @@ impl MasterClient {
             software_version: self.software_version.clone(),
             fs_ctime: self.startup_time_ms as i64,
             component_info: Some(self.component_info.clone()),
+            draining: self.draining.load(Ordering::SeqCst).then_some(true),
             ..Default::default()
         };
         for item in storages {

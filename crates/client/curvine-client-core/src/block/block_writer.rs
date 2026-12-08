@@ -297,6 +297,52 @@ impl Drop for InflightGuard<'_> {
     }
 }
 
+/// How often the open of a new block is moved to other workers after a
+/// replica refused it, counting the first try.
+pub(crate) const MAX_OPEN_ATTEMPTS: usize = 3;
+
+/// A failed open of a block's replicas: the error, and the replica that
+/// refused when it is known.
+#[derive(Debug)]
+pub struct BlockOpenError {
+    pub error: FsError,
+    pub worker: Option<WorkerAddress>,
+}
+
+/// Whether the open of a new block may move to other workers after `error`.
+///
+/// Only failures that are about the worker, not the data: a worker that is
+/// draining for a planned stop, an unreachable one, or one that did not answer
+/// in time. Nothing was acknowledged by any replica, and `open_all` cancelled
+/// the replicas it had opened, so the block can be given back.
+pub(crate) fn retryable_open_error(error: &FsError) -> bool {
+    matches!(
+        error,
+        FsError::WorkerDraining(_) | FsError::IO(_) | FsError::Timeout(_)
+    )
+}
+
+/// The id of the worker to leave out of the next try, or `None` when the open
+/// must not be retried: the attempts are used up, the error is not about the
+/// worker, or no worker is named to leave out.
+pub(crate) fn plan_open_retry(attempt: usize, failure: &BlockOpenError) -> Option<u32> {
+    if attempt >= MAX_OPEN_ATTEMPTS || !retryable_open_error(&failure.error) {
+        return None;
+    }
+    failure.worker.as_ref().map(|w| w.worker_id)
+}
+
+/// Whether the master's answer to a give-back can be written to: a different
+/// block than the one given back, with at least as many replicas, so a retry
+/// never writes fewer copies than the file is configured for.
+pub(crate) fn replacement_usable(
+    released_id: i64,
+    replicas: usize,
+    replacement: &LocatedBlock,
+) -> bool {
+    replacement.id != released_id && replacement.locs.len() >= replicas
+}
+
 pub struct BlockWriter {
     inners: Vec<WriterAdapter>,
     locate: LocatedBlock,
@@ -310,24 +356,55 @@ impl BlockWriter {
         pos: i64,
         block_size: i64,
     ) -> FsResult<Self> {
+        Self::open(fs_context, locate, pos, block_size)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    /// `new`, and a failure also names the replica that refused.
+    pub async fn open(
+        fs_context: Arc<FsContext>,
+        locate: LocatedBlock,
+        pos: i64,
+        block_size: i64,
+    ) -> Result<Self, BlockOpenError> {
         if locate.locs.is_empty() {
-            return err_box!("There is no available worker");
+            return Err(BlockOpenError {
+                error: FsError::common("There is no available worker"),
+                worker: None,
+            });
         }
 
-        let inners = open_all(
+        let refused = Arc::new(std::sync::Mutex::new(None));
+        let opened = open_all(
             locate.locs.len(),
             rollback_on_failure(&locate.block, pos),
             |idx| {
-                WriterAdapter::new(
+                let refused = refused.clone();
+                let worker = locate.locs[idx].clone();
+                let adapter = WriterAdapter::new(
                     fs_context.clone(),
                     &locate,
                     &locate.locs[idx],
                     pos,
                     block_size,
-                )
+                );
+                async move {
+                    adapter.await.map_err(|e| {
+                        *refused.lock().unwrap() = Some(worker);
+                        e
+                    })
+                }
             },
         )
-        .await?;
+        .await;
+        let inners = match opened {
+            Ok(inners) => inners,
+            Err(error) => {
+                let worker = refused.lock().unwrap().take();
+                return Err(BlockOpenError { error, worker });
+            }
+        };
 
         let writer = Self {
             inners,
@@ -465,8 +542,9 @@ impl BlockWriter {
 #[cfg(test)]
 mod tests {
     use super::{
-        cancel_opened, finish_all_cancellations, open_all, rollback_on_failure, InflightGuard,
-        OpenedAdapter,
+        cancel_opened, finish_all_cancellations, open_all, plan_open_retry, replacement_usable,
+        retryable_open_error, rollback_on_failure, BlockOpenError, InflightGuard, OpenedAdapter,
+        MAX_OPEN_ATTEMPTS,
     };
     use curvine_error::{FsError, FsResult};
     use curvine_metrics::Metrics;
@@ -560,6 +638,71 @@ mod tests {
                 Ok(())
             }
         }
+    }
+
+    fn refused_by(worker_id: u32, error: FsError) -> BlockOpenError {
+        BlockOpenError {
+            error,
+            worker: Some(WorkerAddress {
+                worker_id,
+                ..Default::default()
+            }),
+        }
+    }
+
+    #[test]
+    fn open_errors_about_the_worker_are_retryable() {
+        assert!(retryable_open_error(&FsError::worker_draining("draining")));
+        assert!(retryable_open_error(&FsError::io(std::io::Error::other(
+            "connection refused"
+        ))));
+        assert!(!retryable_open_error(&FsError::common("bad request")));
+        assert!(!retryable_open_error(&FsError::disk_out_of_space("full")));
+        assert!(!retryable_open_error(&FsError::file_not_found("/a")));
+        assert!(!retryable_open_error(&FsError::no_available_worker("none")));
+    }
+
+    #[test]
+    fn a_retry_names_the_refusing_worker_and_stops_after_the_attempts() {
+        let draining = refused_by(7, FsError::worker_draining("draining"));
+        assert_eq!(plan_open_retry(1, &draining), Some(7));
+        assert_eq!(plan_open_retry(MAX_OPEN_ATTEMPTS - 1, &draining), Some(7));
+        assert_eq!(plan_open_retry(MAX_OPEN_ATTEMPTS, &draining), None);
+
+        // An error that is not about the worker is returned as it is.
+        let other = refused_by(7, FsError::common("bad request"));
+        assert_eq!(plan_open_retry(1, &other), None);
+
+        // Without a named worker there is nothing to leave out of the next try.
+        let unnamed = BlockOpenError {
+            error: FsError::worker_draining("draining"),
+            worker: None,
+        };
+        assert_eq!(plan_open_retry(1, &unnamed), None);
+    }
+
+    #[test]
+    fn a_replacement_must_be_a_new_block_with_all_replicas() {
+        let block = |id: i64, workers: u32| {
+            LocatedBlock::new(
+                ExtendedBlock {
+                    id,
+                    ..Default::default()
+                },
+                (0..workers)
+                    .map(|worker_id| WorkerAddress {
+                        worker_id,
+                        ..Default::default()
+                    })
+                    .collect(),
+            )
+        };
+        assert!(replacement_usable(10, 2, &block(11, 2)));
+        assert!(replacement_usable(10, 2, &block(11, 3)));
+        // The master kept the block: the same block comes back.
+        assert!(!replacement_usable(10, 2, &block(10, 2)));
+        // Fewer copies than the file is configured for.
+        assert!(!replacement_usable(10, 2, &block(11, 1)));
     }
 
     #[tokio::test]

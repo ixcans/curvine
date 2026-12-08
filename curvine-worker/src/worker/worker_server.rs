@@ -34,10 +34,11 @@ use curvine_runtime::sync::FastMutex;
 use curvine_storage_spdk::SpdkEnv;
 use curvine_web::server::{WebHandlerService, WebServer};
 use dashmap::DashMap;
-use log::info;
+use log::{info, warn};
 use once_cell::sync::OnceCell;
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 static CLUSTER_CONF: OnceCell<ClusterConf> = OnceCell::new();
 
@@ -291,6 +292,37 @@ impl Worker {
         service
             .replication_manager
             .with_master_client(master_client.clone());
+
+        // Planned stop (SIGTERM, ctrl-c): refuse new write streams, tell the
+        // master to place no new blocks here, and let the open streams finish
+        // before the shutdown hook below unregisters the worker. Reads keep
+        // being served while this runs.
+        let drain_store = block_store.clone();
+        let drain_client = master_client.clone();
+        let drain_timeout = Duration::from_millis(conf.worker.drain_timeout_ms());
+        rpc_server.add_drain_hook(move || {
+            drain_store.start_drain();
+            drain_client.start_drain();
+            let open = drain_store.open_write_streams();
+            info!(
+                "Draining: {} open write stream(s), waiting up to {:?} for them to finish",
+                open, drain_timeout
+            );
+            let started = Instant::now();
+            if drain_store.wait_write_streams_idle(drain_timeout) {
+                info!(
+                    "Drain finished after {:?}: no open write streams, {} were open at the signal",
+                    started.elapsed(),
+                    open
+                );
+            } else {
+                warn!(
+                    "Drain timed out after {:?} with {} write stream(s) still open; stopping anyway",
+                    started.elapsed(),
+                    drain_store.open_write_streams()
+                );
+            }
+        });
 
         let spdk_enabled = conf.worker.spdk_disk.enabled;
         rpc_server.add_shutdown_hook(move || {

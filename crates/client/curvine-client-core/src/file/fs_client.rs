@@ -595,8 +595,16 @@ impl FsClient {
         file_len: i64,
         last_block: Option<ExtendedBlock>,
     ) -> FsResult<LocatedBlock> {
-        self.add_block0(path, None, commit_blocks, file_len, last_block)
-            .await
+        self.add_block0(
+            path,
+            None,
+            commit_blocks,
+            file_len,
+            last_block,
+            None,
+            Vec::new(),
+        )
+        .await
     }
 
     pub async fn add_block_by_id(
@@ -607,10 +615,47 @@ impl FsClient {
         file_len: i64,
         last_block: Option<ExtendedBlock>,
     ) -> FsResult<LocatedBlock> {
-        self.add_block0(path, Some(id), commit_blocks, file_len, last_block)
-            .await
+        self.add_block0(
+            path,
+            Some(id),
+            commit_blocks,
+            file_len,
+            last_block,
+            None,
+            Vec::new(),
+        )
+        .await
     }
 
+    /// Gives back an allocated block that no replica accepted a byte of and
+    /// asks for the next one, on workers other than `exclude_workers` (on top
+    /// of the context's failed-worker cache). `last_block` is the block before
+    /// the released one. Nothing is committed with this call.
+    ///
+    /// The master drops the block only while it is still the file's empty last
+    /// block; when it keeps the block, the answer is that same block again.
+    pub async fn replace_unwritten_block_by_id(
+        &self,
+        path: &Path,
+        id: i64,
+        file_len: i64,
+        last_block: Option<ExtendedBlock>,
+        release_block_id: i64,
+        exclude_workers: Vec<u32>,
+    ) -> FsResult<LocatedBlock> {
+        self.add_block0(
+            path,
+            Some(id),
+            Vec::new(),
+            file_len,
+            last_block,
+            Some(release_block_id),
+            exclude_workers,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn add_block0(
         &self,
         path: &Path,
@@ -618,6 +663,8 @@ impl FsClient {
         commit_blocks: Vec<CommitBlock>,
         file_len: i64,
         last_block: Option<ExtendedBlock>,
+        release_block_id: Option<i64>,
+        extra_exclude: Vec<u32>,
     ) -> FsResult<LocatedBlock> {
         let _mutation_guard = self.mutation_guard([path]);
         let commit_blocks = commit_blocks
@@ -625,15 +672,23 @@ impl FsClient {
             .map(|v| ProtoUtils::commit_block_to_pb(v.clone()))
             .collect();
 
+        let mut exclude_workers = self.context.exclude_workers();
+        for id in extra_exclude {
+            if !exclude_workers.contains(&id) {
+                exclude_workers.push(id);
+            }
+        }
+
         let header = AddBlockRequest {
             path: path.encode(),
             commit_blocks,
-            exclude_workers: self.context.exclude_workers(),
+            exclude_workers,
             located: true,
             client_address: self.context.client_addr_pb(),
             file_len,
             last_block: last_block.map(ProtoUtils::extend_block_to_pb),
             inode_id,
+            release_block_id,
         };
 
         let rep_header =
@@ -657,6 +712,7 @@ impl FsClient {
                     file_len: 0,
                     last_block: None,
                     inode_id: None,
+                    release_block_id: None,
                 }
             })
             .collect();

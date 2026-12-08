@@ -14,6 +14,9 @@
 
 pub use curvine_storage_local::{BlockMeta, BlockState};
 
+mod write_drain;
+pub use self::write_drain::{WriteDrain, WriteTicket};
+
 mod block_store;
 pub use self::block_store::{BlockStore, CorruptCheck, ScanResult};
 

@@ -28,7 +28,8 @@ mod batch_block_writer;
 pub use self::batch_block_writer::BatchBlockWriter;
 
 mod block_writer;
-pub use self::block_writer::BlockWriter;
+pub(crate) use self::block_writer::{plan_open_retry, replacement_usable, MAX_OPEN_ATTEMPTS};
+pub use self::block_writer::{BlockOpenError, BlockWriter};
 
 mod write_limiter;
 pub use self::write_limiter::WriteLimiter;

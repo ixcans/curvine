@@ -363,6 +363,18 @@ impl WriteFileBlocks {
         Ok(())
     }
 
+    /// Takes the last block out again when it is `block_id`, for a writer that
+    /// gives back a block it never wrote and asks the master for another one.
+    /// Any other block stays.
+    pub fn pop_last_block(&mut self, block_id: i64) -> Option<LocatedBlock> {
+        if self.block_locs.last().map(|lb| lb.id) != Some(block_id) {
+            return None;
+        }
+        self.search_off.pop();
+        self.commit_blocks.remove(&block_id);
+        self.block_locs.pop()
+    }
+
     fn search_block_mut(&mut self, block_id: i64) -> Option<&mut LocatedBlock> {
         let idx = self
             .block_locs
@@ -382,5 +394,65 @@ impl WriteFileBlocks {
 
     pub fn last_block(&self) -> Option<ExtendedBlock> {
         self.block_locs.last().map(|x| x.block.clone())
+    }
+}
+
+#[cfg(test)]
+mod write_file_blocks_tests {
+    use super::*;
+
+    fn located(id: i64) -> LocatedBlock {
+        LocatedBlock::new(
+            ExtendedBlock {
+                id,
+                ..Default::default()
+            },
+            vec![],
+        )
+    }
+
+    fn blocks_with(ids: &[i64]) -> WriteFileBlocks {
+        let mut blocks = WriteFileBlocks::new(FileBlocks {
+            status: FileStatus {
+                block_size: 100,
+                ..Default::default()
+            },
+            block_locs: vec![],
+        });
+        for id in ids {
+            blocks.add_block(located(*id)).unwrap();
+        }
+        blocks
+    }
+
+    #[test]
+    fn pop_last_block_takes_only_the_named_last_block() {
+        let mut blocks = blocks_with(&[10, 11]);
+
+        assert!(blocks.pop_last_block(10).is_none(), "not the last block");
+        assert!(blocks.pop_last_block(99).is_none(), "unknown block");
+        assert_eq!(blocks.block_locs.len(), 2);
+
+        assert_eq!(blocks.pop_last_block(11).map(|lb| lb.id), Some(11));
+        assert_eq!(blocks.last_block().map(|b| b.id), Some(10));
+    }
+
+    #[test]
+    fn the_next_block_takes_the_offset_of_the_popped_one() {
+        let mut blocks = blocks_with(&[10]);
+        blocks.add_block(located(11)).unwrap();
+        assert_eq!(
+            blocks.get_block(100).map(|(off, lb)| (off, lb.id)),
+            Some((0, 11))
+        );
+
+        blocks.pop_last_block(11).unwrap();
+        assert!(blocks.get_block(100).is_none());
+
+        blocks.add_block(located(12)).unwrap();
+        assert_eq!(
+            blocks.get_block(150).map(|(off, lb)| (off, lb.id)),
+            Some((50, 12))
+        );
     }
 }

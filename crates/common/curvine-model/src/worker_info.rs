@@ -104,6 +104,12 @@ pub struct WorkerInfo {
     pub scheduled_seq: u64,
     #[serde(skip)]
     pub read_cache_reservation: Option<crate::ReadCacheReservation>,
+    /// The worker reported on its last heartbeat that it is shutting down and
+    /// finishing its open write streams. Master-only and never persisted: the
+    /// next registration or heartbeat without the flag clears it. A draining
+    /// worker takes no new blocks but still serves reads.
+    #[serde(skip)]
+    pub draining: bool,
 }
 
 impl WorkerInfo {
@@ -135,6 +141,7 @@ impl WorkerInfo {
             scheduled_block_bytes: 0,
             scheduled_seq: 0,
             read_cache_reservation: None,
+            draining: false,
         }
     }
 
@@ -176,7 +183,7 @@ impl WorkerInfo {
     }
 
     pub fn can_allocate(&self, block_size: i64) -> bool {
-        if !self.is_live() {
+        if !self.is_live() || self.draining {
             return false;
         }
         // 0 is a valid size: no capacity constraint, pick any live worker.
@@ -618,6 +625,7 @@ impl Default for WorkerInfo {
             scheduled_block_bytes: 0,
             scheduled_seq: 0,
             read_cache_reservation: None,
+            draining: false,
         }
     }
 }
@@ -665,6 +673,22 @@ mod tests {
         };
         assert!(worker.can_allocate(0));
         assert!(!worker.can_allocate(1));
+    }
+
+    #[test]
+    fn a_draining_worker_takes_no_new_block_but_stays_live() {
+        let mut worker = WorkerInfo {
+            available: 1 << 30,
+            ..Default::default()
+        };
+        assert!(worker.can_allocate(128 << 20));
+        assert!(worker.can_allocate(0));
+
+        worker.draining = true;
+        assert!(!worker.can_allocate(128 << 20));
+        assert!(!worker.can_allocate(0));
+        // Replicas on it keep being served to readers.
+        assert!(worker.is_live());
     }
 
     #[test]

@@ -31,6 +31,7 @@ pub struct RpcServer<S> {
     addr: InetAddr,
     monitor: ServerMonitor,
     shutdown_hook: Mutex<Vec<Box<dyn FnOnce() + Send + Sync + 'static>>>,
+    drain_hook: Mutex<Vec<Box<dyn FnOnce() + Send + Sync + 'static>>>,
 }
 
 impl<S> RpcServer<S>
@@ -51,6 +52,7 @@ where
             addr,
             monitor: ServerMonitor::new(),
             shutdown_hook: Mutex::new(vec![]),
+            drain_hook: Mutex::new(vec![]),
         }
     }
 
@@ -64,6 +66,7 @@ where
             addr,
             monitor: ServerMonitor::new(),
             shutdown_hook: Mutex::new(vec![]),
+            drain_hook: Mutex::new(vec![]),
         }
     }
 
@@ -88,43 +91,58 @@ where
     // Start server asynchronously
     async fn start0(&self) {
         let ctrl_c = tokio::signal::ctrl_c();
+        let accept = self.run();
+        tokio::pin!(accept);
 
+        // True when the server was told to stop; false when it stopped by itself.
         #[cfg(target_os = "linux")]
-        {
+        let signalled = {
             use tokio::signal::unix::{signal, SignalKind};
             // kill -p pid will send libc::SIGTERM signal (15).
             let mut unix_sig = signal(SignalKind::terminate()).unwrap();
 
             tokio::select! {
-                res = self.run() => {
+                res = &mut accept => {
                     if let Err(err) = res {
                         error!("failed to accept, cause = {:?}", err);
                     }
+                    false
                 }
 
                 _ = ctrl_c => {
                     info!("Receive ctrl_c signal, shutting down {}", self.conf.name);
+                    true
                 }
 
                 _ = unix_sig.recv()  => {
                       info!("Received SIGTERM, shutting down {} gracefully...", self.conf.name);
+                      true
                 }
             }
-        }
+        };
 
         #[cfg(not(target_os = "linux"))]
-        {
+        let signalled = {
             tokio::select! {
-                res = self.run() => {
+                res = &mut accept => {
                     if let Err(err) = res {
                         error!("failed to accept, cause = {:?}", err);
                     }
+                    false
                 }
 
                 _ = ctrl_c => {
                     info!("Receive ctrl_c signal, shutting down {}", self.conf.name);
+                    true
                 }
             }
+        };
+
+        // The drain hooks run while the accept loop is still polled: the
+        // server keeps answering new connections (a worker refuses new write
+        // streams and serves reads) until they have finished.
+        if signalled {
+            self.do_drain_hook(&mut accept).await;
         }
 
         self.monitor.advance_shutdown();
@@ -245,6 +263,56 @@ where
         state.push(Box::new(hook));
     }
 
+    /// Registers work that runs after a stop signal and before the server
+    /// stops accepting connections, for example waiting for in-flight
+    /// requests. Hooks run in registration order on one thread; the server
+    /// shuts down after the last one returns.
+    pub fn add_drain_hook<T: FnOnce() + Send + Sync + 'static>(&self, hook: T) {
+        let mut state = self.drain_hook.lock().unwrap();
+        state.push(Box::new(hook));
+    }
+
+    /// Runs the drain hooks while `accept` keeps being polled, so connections
+    /// are still accepted and served during the drain.
+    async fn do_drain_hook<F>(&self, accept: &mut F)
+    where
+        F: std::future::Future<Output = CommonResult<()>> + Unpin,
+    {
+        let hooks = {
+            let mut state = self.drain_hook.lock().unwrap();
+            std::mem::take(&mut *state)
+        };
+        if hooks.is_empty() {
+            return;
+        }
+        let (done_tx, mut done_rx) = tokio::sync::oneshot::channel();
+        // Same rule as the shutdown hooks: never join on an I/O thread.
+        thread::spawn(move || {
+            for func in hooks {
+                func()
+            }
+            let _ = done_tx.send(());
+        });
+
+        let mut accepting = true;
+        loop {
+            tokio::select! {
+                res = &mut done_rx => {
+                    res.expect("server drain hook thread panicked");
+                    return;
+                }
+                res = &mut *accept, if accepting => {
+                    // The accept loop only ends on a fatal error; the drain
+                    // still runs to its end.
+                    accepting = false;
+                    if let Err(err) = res {
+                        error!("failed to accept during drain, cause = {:?}", err);
+                    }
+                }
+            }
+        }
+    }
+
     async fn do_shutdown_hook(&self) {
         let hooks = {
             let mut state = self.shutdown_hook.lock().unwrap();
@@ -294,6 +362,82 @@ mod shutdown_tests {
         fn get_message_handler(&self, _: Option<curvine_net::net::ConnState>) -> Self::Item {
             Echo
         }
+    }
+
+    #[test]
+    fn drain_hooks_finish_before_shutdown_while_accepting_continues() {
+        let rt = Arc::new(Runtime::single());
+        let server = Arc::new(RpcServer::with_rt(
+            rt.clone(),
+            ServerConf::with_hostname("127.0.0.1", 0),
+            Echo,
+        ));
+        let polled = Arc::new(Mutex::new(0usize));
+        let hook_done = Arc::new(Mutex::new(false));
+        let flag = hook_done.clone();
+        server.add_drain_hook(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            *flag.lock().unwrap() = true;
+        });
+
+        let counter = polled.clone();
+        let task_server = server.clone();
+        let task = rt.spawn(async move {
+            // An accept loop that never ends, counting how often it is polled.
+            let mut accept = Box::pin(std::future::poll_fn(move |cx| {
+                *counter.lock().unwrap() += 1;
+                cx.waker().wake_by_ref();
+                std::task::Poll::<CommonResult<()>>::Pending
+            }));
+            task_server.do_drain_hook(&mut accept).await;
+        });
+        rt.block_on(task).unwrap();
+
+        assert!(*hook_done.lock().unwrap());
+        assert!(*polled.lock().unwrap() > 1, "accept loop kept being polled");
+    }
+
+    #[test]
+    fn drain_hook_waits_even_when_the_accept_loop_fails() {
+        let rt = Arc::new(Runtime::single());
+        let server = Arc::new(RpcServer::with_rt(
+            rt.clone(),
+            ServerConf::with_hostname("127.0.0.1", 0),
+            Echo,
+        ));
+        let hook_done = Arc::new(Mutex::new(false));
+        let flag = hook_done.clone();
+        server.add_drain_hook(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            *flag.lock().unwrap() = true;
+        });
+
+        let task_server = server.clone();
+        let task = rt.spawn(async move {
+            let mut accept = Box::pin(std::future::ready::<CommonResult<()>>(Err(
+                curvine_core_error::CommonError::from("listener failed"),
+            )));
+            task_server.do_drain_hook(&mut accept).await;
+        });
+        rt.block_on(task).unwrap();
+
+        assert!(*hook_done.lock().unwrap());
+    }
+
+    #[test]
+    fn no_drain_hook_returns_at_once() {
+        let rt = Arc::new(Runtime::single());
+        let server = Arc::new(RpcServer::with_rt(
+            rt.clone(),
+            ServerConf::with_hostname("127.0.0.1", 0),
+            Echo,
+        ));
+        let task_server = server.clone();
+        let task = rt.spawn(async move {
+            let mut accept = Box::pin(std::future::pending::<CommonResult<()>>());
+            task_server.do_drain_hook(&mut accept).await;
+        });
+        rt.block_on(task).unwrap();
     }
 
     #[test]
