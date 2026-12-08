@@ -517,6 +517,12 @@ impl WorkerManager {
         Some(worker.clone())
     }
 
+    /// Workers removed because a new worker registered on their endpoint. The
+    /// caller owes each the cleanup of a lost worker.
+    pub fn take_stale_workers(&mut self) -> Vec<u32> {
+        self.worker_map.take_stale_removed()
+    }
+
     pub fn remove_expired_worker_if_stale(
         &mut self,
         id: u32,

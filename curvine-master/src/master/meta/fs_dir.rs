@@ -1386,11 +1386,7 @@ impl FsDir {
                 continue;
             };
 
-            // Cache-mode load jobs use the Delete TTL action. Files in fs-mode
-            // use Free instead and retain their normal replica-recovery path.
-            if !file.storage_policy.both_exists()
-                || file.storage_policy.ttl_action != TtlAction::Delete
-            {
+            if !Self::invalidates_on_lost_cache(file) {
                 continue;
             }
 
@@ -1421,6 +1417,28 @@ impl FsDir {
         self.journal_writer
             .log_cache_invalidations(self, journal_inodes)?;
         Ok(result)
+    }
+
+    /// Whether a file whose cache block lost every replica is dropped from the
+    /// cache and left to be reloaded from its UFS object.
+    ///
+    /// Cache-mode load jobs use the Delete TTL action: the next read reloads
+    /// the file. A file in fs-mode uses Free. It qualifies only once it has been
+    /// exported (state Both with a UFS mtime): the UFS object then holds the
+    /// same bytes, and the master queues a reload after the invalidation (see
+    /// `UfsLoader::cache_invalidation`). A file in fs-mode that was never
+    /// exported, or was written since (state Cv), has no other copy and keeps
+    /// its normal replica-recovery path.
+    fn invalidates_on_lost_cache(file: &InodeFile) -> bool {
+        let policy = &file.storage_policy;
+        if !policy.both_exists() {
+            return false;
+        }
+        match policy.ttl_action {
+            TtlAction::Delete => true,
+            TtlAction::Free => policy.ufs_mtime != 0,
+            _ => false,
+        }
     }
 
     pub fn get_worker_block_ids(&self, worker_id: u32) -> FsResult<Vec<i64>> {

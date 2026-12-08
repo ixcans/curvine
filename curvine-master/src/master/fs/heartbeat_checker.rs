@@ -65,6 +65,41 @@ impl HeartbeatChecker {
     }
 }
 
+impl HeartbeatChecker {
+    /// Asynchronously delete all block locations of a lost worker, invalidate
+    /// the cache files that no replica can serve any more, and queue the
+    /// remaining blocks for re-replication.
+    fn spawn_lost_cleanup(&self, id: u32) {
+        let fs = self.fs.clone();
+        let rm = self.replication_manager.clone();
+        let res = self.executor.spawn(move || {
+            let spend = TimeSpent::new();
+            let cleanup = match fs.delete_locations(id) {
+                Err(e) => {
+                    warn!("{}", curvine_core_error::err_msg!(e));
+                    Default::default()
+                }
+                Ok(res) => res,
+            };
+            let replication_block_num = cleanup.replication_block_ids.len();
+            if let Err(e) = rm.report_under_replicated_blocks(id, cleanup.replication_block_ids) {
+                error!(
+                    "Errors on reporting under-replicated {} blocks. err: {:?}",
+                    replication_block_num, e
+                );
+            }
+            info!(
+                "Delete worker {} all locations used {} ms",
+                id,
+                spend.used_ms()
+            );
+        });
+        if let Err(e) = &res {
+            warn!("{}", e);
+        }
+    }
+}
+
 impl LoopTask for HeartbeatChecker {
     type Error = FsError;
 
@@ -109,6 +144,8 @@ impl LoopTask for HeartbeatChecker {
                 for id in expired_workers {
                     self.fs.forget_passive_worker(id);
                 }
+                // Cleanup of a stale worker is the active master's job.
+                self.fs.worker_manager.write().take_stale_workers();
                 if let Err(e) = self.fs.retry_passive_block_reports() {
                     warn!("follower block-report replay failed: {}", e);
                 }
@@ -200,34 +237,16 @@ impl LoopTask for HeartbeatChecker {
                 id, worker.address, worker.last_update, self.worker_lost_ms
             );
 
-            // Asynchronously delete all block location data.
-            let fs = self.fs.clone();
-            let rm = self.replication_manager.clone();
-            let res = self.executor.spawn(move || {
-                let spend = TimeSpent::new();
-                let cleanup = match fs.delete_locations(id) {
-                    Err(e) => {
-                        warn!("{}", curvine_core_error::err_msg!(e));
-                        Default::default()
-                    }
-                    Ok(res) => res,
-                };
-                let replication_block_num = cleanup.replication_block_ids.len();
-                if let Err(e) = rm.report_under_replicated_blocks(id, cleanup.replication_block_ids)
-                {
-                    error!(
-                        "Errors on reporting under-replicated {} blocks. err: {:?}",
-                        replication_block_num, e
-                    );
-                }
-                info!(
-                    "Delete worker {} all locations used {} ms",
-                    id,
-                    spend.used_ms()
-                );
-            });
-            if let Err(e) = &res {
-                warn!("{}", e);
+            self.spawn_lost_cleanup(id);
+        }
+
+        // A worker dropped because a replacement registered on its endpoint
+        // before it expired is lost too: its recorded locations must not keep
+        // blocks looking replicated.
+        if self.monitor.is_active() {
+            let stale_workers = self.fs.worker_manager.write().take_stale_workers();
+            for id in stale_workers {
+                self.spawn_lost_cleanup(id);
             }
         }
 
@@ -515,6 +534,54 @@ mod tests {
             "the rebased worker must survive the next judgment"
         );
         assert_eq!(location_count(&fs), 1);
+        forget_checker(checker);
+    }
+
+    // A replacement that registers on the endpoint of a worker not yet marked
+    // lost drops that worker from the map. Its recorded block locations must be
+    // removed like a lost worker's, or its blocks stay "replicated" on a worker
+    // that no longer exists and are never repaired.
+    #[test]
+    fn stale_worker_replaced_on_its_endpoint_loses_its_locations() {
+        let (fs, checker) = fixture("stale-endpoint");
+        fs.master_monitor.journal_ctl.set_state(RoleState::Leader);
+        checker.run().unwrap();
+        assert_eq!(location_count(&fs), 1);
+
+        fs.worker_manager
+            .write()
+            .worker_map
+            .insert(
+                WorkerAddress {
+                    worker_id: WORKER_ID + 1,
+                    ..Default::default()
+                },
+                1,
+                String::new(),
+                Default::default(),
+                String::new(),
+                0,
+                vec![],
+                None,
+            )
+            .unwrap();
+        assert!(!worker_live(&fs), "the stale worker is dropped on register");
+
+        checker.run().unwrap();
+
+        // The cleanup runs on the executor thread.
+        for _ in 0..100 {
+            if location_count(&fs) == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(
+            location_count(&fs),
+            0,
+            "the stale worker's locations must be removed"
+        );
+        assert!(fs.worker_manager.write().take_stale_workers().is_empty());
         forget_checker(checker);
     }
 }

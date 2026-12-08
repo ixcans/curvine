@@ -1151,20 +1151,85 @@ fn corrupted_last_replica_invalidates_cache_so_reads_fall_back_to_ufs() -> Commo
 }
 
 #[test]
-fn lost_worker_keeps_ufs_backed_fs_mode_file_for_replica_recovery() -> CommonResult<()> {
+fn lost_worker_invalidates_exported_fs_mode_file_whose_last_replica_is_gone() -> CommonResult<()> {
     let _serial = master_fs_test_serial();
-    let fs = new_fs(true, "lost-worker-fs-mode-replica-recovery");
+    let fs = new_fs(true, "lost-worker-fs-mode-exported");
     let path = "/ufs-backed-file";
     let (before, block) = create_ufs_backed_cache_file(&fs, path, TtlAction::Free)?;
+    assert!(before.cv_valid(None));
 
     let cleanup = fs.delete_locations(block.locs[0].worker_id)?;
 
+    // The bucket holds the bytes: the cache copy is dropped, not repaired, and
+    // the master reloads it from the bucket.
     assert_eq!(cleanup.removed_block_ids, vec![block.block.id]);
-    assert_eq!(cleanup.replication_block_ids, vec![block.block.id]);
+    assert!(cleanup.replication_block_ids.is_empty());
 
     let after = fs.file_status(path)?;
-    assert_eq!(after.storage_policy.state, before.storage_policy.state);
-    assert!(after.cv_valid(None));
+    assert!(!after.cv_exists());
+    assert!(after.ufs_exists());
+    assert_eq!(
+        after.storage_policy.ufs_mtime,
+        before.storage_policy.ufs_mtime
+    );
+    assert_eq!(after.len, before.len);
+    assert!(fs.get_block_locations(path)?.block_locs.is_empty());
+    Ok(())
+}
+
+#[test]
+fn lost_worker_keeps_exported_fs_mode_file_when_a_replica_survives() -> CommonResult<()> {
+    let _serial = master_fs_test_serial();
+    let fs = new_fs(true, "lost-worker-fs-mode-surviving-replica");
+    let path = "/ufs-backed-file";
+    let (_, block) = create_ufs_backed_cache_file(&fs, path, TtlAction::Free)?;
+
+    let mut replica_worker = WorkerInfo::default();
+    replica_worker.address.worker_id = 101;
+    fs.add_test_worker(replica_worker);
+    fs.fs_dir
+        .read()
+        .add_block_location(block.block.id, BlockLocation::with_id(101))?;
+
+    let cleanup = fs.delete_locations(block.locs[0].worker_id)?;
+
+    assert_eq!(cleanup.replication_block_ids, vec![block.block.id]);
+    assert!(fs.file_status(path)?.cv_valid(None));
+    Ok(())
+}
+
+#[test]
+fn lost_worker_keeps_unexported_fs_mode_file_for_replica_recovery() -> CommonResult<()> {
+    let _serial = master_fs_test_serial();
+    let fs = new_fs(true, "lost-worker-fs-mode-unexported");
+    let path = "/not-yet-exported";
+    let client = ClientAddress::default();
+    let status = fs.create_with_opts(
+        path,
+        CreateFileOptsBuilder::new()
+            .ttl_action(TtlAction::Free)
+            .build(),
+        OpenFlags::new_create(),
+    )?;
+    let block = fs.add_block(path, None, client.clone(), vec![], vec![], 0, None)?;
+    fs.complete_file(
+        path,
+        None,
+        status.block_size,
+        vec![full_commit(&block, status.block_size)],
+        &client.client_name,
+        false,
+        None,
+    )?;
+
+    let cleanup = fs.delete_locations(block.locs[0].worker_id)?;
+
+    // No UFS mtime: the export has not been stamped, so the cache holds the
+    // only copy and is never discarded.
+    assert_eq!(cleanup.replication_block_ids, vec![block.block.id]);
+    let after = fs.file_status(path)?;
+    assert!(after.cv_exists());
+    assert!(!after.ufs_exists());
     Ok(())
 }
 

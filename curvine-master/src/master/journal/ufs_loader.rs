@@ -14,8 +14,8 @@
 
 use crate::common::UfsFactory;
 use crate::master::journal::{
-    CompleteFileEntry, DeleteEntry, JournalBatch, JournalEntry, JournalWriter, MkdirEntry,
-    ReleaseWriterEntry, RenameEntry,
+    CacheInvalidationEntry, CompleteFileEntry, DeleteEntry, JournalBatch, JournalEntry,
+    JournalWriter, MkdirEntry, ReleaseWriterEntry, RenameEntry,
 };
 use crate::master::meta::inode::InodeDir;
 use crate::master::{Master, MasterMetrics, MountManager, SyncFsDir};
@@ -24,7 +24,9 @@ use curvine_core_error::{err_box, CommonResult};
 use curvine_error::FsError;
 use curvine_error::FsResult;
 use curvine_fs_api::{FileSystem, Path};
-use curvine_model::{TransferCommand, TransferKind, TransferState, SOURCE_NOT_FOUND_MARKER};
+use curvine_model::{
+    is_transfer_temp_path, TransferCommand, TransferKind, TransferState, SOURCE_NOT_FOUND_MARKER,
+};
 use curvine_raft::proto::raft::{AppliedIndex, FsmState};
 use curvine_raft::raft::storage::{LogStorage, RocksLogStorage};
 use curvine_runtime::common::DurationUnit;
@@ -473,7 +475,8 @@ impl UfsLoader {
                 | JournalEntry::CompleteFile(_)
                 | JournalEntry::Rename(_)
                 | JournalEntry::Delete(_)
-                | JournalEntry::ReleaseWriter(_) => {}
+                | JournalEntry::ReleaseWriter(_)
+                | JournalEntry::CacheInvalidation(_) => {}
                 _ => continue,
             }
 
@@ -736,6 +739,7 @@ impl UfsLoader {
             JournalEntry::Rename(e) => self.rename(e).await,
             JournalEntry::Delete(e) => self.delete(e).await,
             JournalEntry::ReleaseWriter(e) => self.release_writer(e).await,
+            JournalEntry::CacheInvalidation(e) => self.cache_invalidation(e).await,
             _ => Ok(()),
         }
     }
@@ -774,6 +778,11 @@ impl UfsLoader {
         }
 
         let entry_path = Path::from_str(&e.path)?;
+        // A transfer's temp output is renamed onto its target; it is never a
+        // file of its own to write back.
+        if is_transfer_temp_path(&entry_path.full_path()) {
+            return Ok(());
+        }
         let Some((_, mnt)) = self.get_mnt(&entry_path)? else {
             return Ok(());
         };
@@ -798,6 +807,13 @@ impl UfsLoader {
     pub async fn rename(&self, e: &RenameEntry) -> CommonResult<()> {
         let src = Path::from_str(&e.src)?;
         let dst = Path::from_str(&e.dst)?;
+        // The commit of a transfer into the Curvine side (a reload of an
+        // exported file) renames a temp output onto the file. Its bytes came
+        // from the UFS object, so there is nothing to write back, and an export
+        // here would rewrite the object and race the load's own mtime stamp.
+        if is_transfer_temp_path(&src.full_path()) {
+            return Ok(());
+        }
         if let Some((src_ufs_path, mnt)) = self.get_mnt(&src)? {
             let ufs = mnt.ufs()?;
             if !ufs.exists(&src_ufs_path).await? {
@@ -863,11 +879,136 @@ impl UfsLoader {
             Err(FsError::FileNotFound(_)) => return Ok(()),
             Err(err) => return Err(err.into()),
         };
+        if is_transfer_temp_path(&path.full_path()) {
+            return Ok(());
+        }
         let Some((_, mnt)) = self.get_mnt(&path)? else {
             return Ok(());
         };
         self.submit_export_task(&path, &mnt).await?;
         Ok(())
+    }
+
+    /// Reload files of an fs_mode mount whose cache copy the master just
+    /// dropped (every replica of a block was lost, see
+    /// `FsDir::invalidate_lost_cache_files`).
+    ///
+    /// The file is exported, so the UFS object holds the same bytes. The load
+    /// rebuilds the blocks on live workers and stamps the object's mtime, which
+    /// returns the file to state Both. Cache-mode mounts are skipped here
+    /// (`get_mnt` only returns fs_mode mounts): their next read reloads.
+    ///
+    /// Every file is attempted even when one fails to submit, and the entry is
+    /// retried afterwards with the first error. Submitting is idempotent (see
+    /// [`reload_request_id`]) and the entry does not wait for the transfers, so
+    /// a failing or slow load of one file never holds up another file or the
+    /// export of other entries.
+    pub async fn cache_invalidation(&self, e: &CacheInvalidationEntry) -> CommonResult<()> {
+        let mut first_err: Option<FsError> = None;
+        for inode in &e.inodes {
+            if let Err(err) = self.reload_invalidated(inode.id()).await {
+                warn!(
+                    "reload of invalidated cache file {} failed: {}",
+                    inode.id(),
+                    err
+                );
+                first_err.get_or_insert(err);
+            }
+        }
+        match first_err {
+            Some(err) => Err(err.into()),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether inode `id` still needs a reload: it is a file whose cache copy is
+    /// gone and whose UFS object was exported (state Ufs, UFS mtime recorded).
+    /// A file written, reloaded or deleted since the invalidation does not.
+    fn needs_reload(&self, id: i64) -> FsResult<bool> {
+        let fs_dir = self.fs_dir.read();
+        Ok(match fs_dir.store.get_inode(id, None)? {
+            Some(inode) => match inode.as_file_ref() {
+                Ok(file) => {
+                    file.is_complete() && file.ufs_only() && file.storage_policy.ufs_mtime != 0
+                }
+                Err(_) => false,
+            },
+            None => false,
+        })
+    }
+
+    async fn reload_invalidated(&self, id: i64) -> FsResult<()> {
+        if !self.needs_reload(id)? {
+            return Ok(());
+        }
+        let path = match self.get_real_path(id) {
+            Ok(path) => path,
+            Err(FsError::FileNotFound(_)) => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        if is_transfer_temp_path(&path.full_path()) {
+            return Ok(());
+        }
+        let Some((_, mnt)) = self.get_mnt(&path)? else {
+            return Ok(());
+        };
+        self.submit_reload(&path, &mnt).await
+    }
+
+    /// Submits the UFS -> Curvine load of `path` and returns without waiting.
+    ///
+    /// An earlier load of the same path is found by its request id: one still
+    /// running is adopted, a finished one is retried (the file needs loading
+    /// again, which is why it is here).
+    async fn submit_reload(&self, path: &Path, mnt: &MountValue) -> FsResult<()> {
+        let command = self.reload_command(path, mnt)?;
+        let submitted =
+            match tokio::time::timeout(self.copy_timeout, self.transfer.submit(command)).await {
+                Ok(Ok(submitted)) => submitted,
+                Ok(Err(FsError::TransferAlreadyRunning(_))) => return Ok(()),
+                Ok(Err(err)) => return Err(err),
+                Err(_) => {
+                    return err_box!(
+                        "reload of {} timed out after {:?} before it was submitted",
+                        path.full_path(),
+                        self.copy_timeout
+                    )
+                }
+            };
+        if !TransferState::from(submitted.state).is_terminal() {
+            return Ok(());
+        }
+        debug!(
+            "reload transfer {} for {} is {:?}, dispatching a fresh attempt",
+            submitted.job_id,
+            path.full_path(),
+            TransferState::from(submitted.state)
+        );
+        match tokio::time::timeout(self.copy_timeout, self.transfer.retry(&submitted.job_id)).await
+        {
+            Ok(Ok(_)) | Ok(Err(FsError::TransferAlreadyRunning(_))) => Ok(()),
+            Ok(Err(err)) => Err(err),
+            Err(_) => err_box!(
+                "reload of {} timed out after {:?} before the retry was submitted",
+                path.full_path(),
+                self.copy_timeout
+            ),
+        }
+    }
+
+    fn reload_command(&self, path: &Path, mnt: &MountValue) -> FsResult<TransferCommand> {
+        let source = mnt.info.get_ufs_path(path)?.clone_uri();
+        let target = path.clone_uri();
+        Ok(TransferCommand {
+            kind: TransferKind::Load,
+            client_request_id: reload_request_id(&source, &target),
+            source_path: source,
+            target_path: target,
+            submitter: EXPORT_SUBMITTER.to_string(),
+            tenant: String::new(),
+            options: Default::default(),
+            files: Vec::new(),
+        })
     }
 
     pub async fn delete(&self, e: &DeleteEntry) -> CommonResult<()> {
@@ -900,9 +1041,32 @@ fn export_request_id(source: &str, target: &str) -> String {
     TransferCommand::default_client_request_id(TransferKind::Export, source, target)
 }
 
+/// Request id of the reload transfer for `(source, target)`, from the paths
+/// alone like [`export_request_id`], so a replayed entry converges on one job.
+/// It is the id the unified filesystem uses for its own loads of the same pair.
+fn reload_request_id(source: &str, target: &str) -> String {
+    TransferCommand::default_client_request_id(TransferKind::Load, source, target)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reload_request_id_is_deterministic_and_not_the_export_id() {
+        let first = reload_request_id("s3://bucket/db/t1/log", "/mnt/db/t1/log");
+        let second = reload_request_id("s3://bucket/db/t1/log", "/mnt/db/t1/log");
+
+        assert_eq!(first, second);
+        assert_ne!(
+            first,
+            export_request_id("/mnt/db/t1/log", "s3://bucket/db/t1/log")
+        );
+        assert_ne!(
+            first,
+            reload_request_id("s3://bucket/db/t1/other", "/mnt/db/t1/log")
+        );
+    }
 
     #[test]
     fn export_request_id_is_deterministic_for_the_same_paths() {

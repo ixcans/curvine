@@ -28,6 +28,10 @@ pub struct WorkerMap {
     pub(crate) lost_workers: IndexMap<u32, WorkerInfo>,
     // Operator decommission intent keyed by hostname; outlives worker entries and ids.
     pub(crate) decommissioned_hosts: HashSet<String>,
+    // Workers dropped because another worker registered on their endpoint
+    // before they were marked lost. Their block locations are still recorded,
+    // so the leader's heartbeat checker runs the lost-worker cleanup for each.
+    pub(crate) stale_removed: Vec<u32>,
 }
 
 impl Default for WorkerMap {
@@ -42,6 +46,7 @@ impl WorkerMap {
             workers: IndexMap::new(),
             lost_workers: IndexMap::new(),
             decommissioned_hosts: HashSet::new(),
+            stale_removed: Vec::new(),
         }
     }
 
@@ -71,11 +76,19 @@ impl WorkerMap {
         for worker_id in stale_worker_ids {
             if let Some(worker) = self.workers.swap_remove(&worker_id) {
                 self.lost_workers.swap_remove(&worker_id);
+                if !self.stale_removed.contains(&worker_id) {
+                    self.stale_removed.push(worker_id);
+                }
                 removed.push(worker);
             }
         }
 
         removed
+    }
+
+    /// Takes the ids of workers removed as stale since the last call.
+    pub fn take_stale_removed(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.stale_removed)
     }
 
     pub fn ensure_worker_id_addr(&self, addr: &WorkerAddress) -> FsResult<()> {

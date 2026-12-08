@@ -500,6 +500,48 @@ impl UnifiedFileSystem {
         }
     }
 
+    /// Whether the UFS object of an fs-mode file is the copy the master last
+    /// exported: the master's file status passes `ufs_valid` against the object
+    /// (state Ufs or Both, same length and UFS mtime). Any failure to read
+    /// either status counts as no.
+    async fn fs_mode_ufs_matches(
+        &self,
+        cv_path: &Path,
+        ufs_path: &Path,
+        mount: &MountValue,
+    ) -> bool {
+        let cv_status = match self.cv.get_status(cv_path).await {
+            Ok(status) => status,
+            Err(e) => {
+                warn!("no UFS fallback for {}: file status failed: {}", cv_path, e);
+                return false;
+            }
+        };
+        let ufs = match mount.ufs() {
+            Ok(ufs) => ufs,
+            Err(e) => {
+                warn!("no UFS fallback for {}: UFS unavailable: {}", cv_path, e);
+                return false;
+            }
+        };
+        let ufs_status = match ufs.get_status(ufs_path).await {
+            Ok(status) => status,
+            Err(e) => {
+                warn!("no UFS fallback for {}: UFS status failed: {}", cv_path, e);
+                return false;
+            }
+        };
+        if cv_status.ufs_valid(&ufs_status) {
+            true
+        } else {
+            warn!(
+                "no UFS fallback for {}: UFS object differs from the last export",
+                cv_path
+            );
+            false
+        }
+    }
+
     async fn get_cv_reader(
         &self,
         cv_path: &Path,
@@ -509,8 +551,18 @@ impl UnifiedFileSystem {
         let mut blocks = match self.cv.get_block_locations(cv_path).await {
             Ok(blocks) => blocks,
             Err(e) => {
-                if !matches!(e, FsError::FileNotFound(_) | FsError::Expired(_)) {
-                    error!("failed to get block locations for {}: {}", cv_path, e)
+                if matches!(e, FsError::FileNotFound(_) | FsError::Expired(_)) {
+                    return Ok(None);
+                }
+                error!("failed to get block locations for {}: {}", cv_path, e);
+                // Cache mode treats the UFS object as authoritative. In fs mode
+                // the bucket copy is only as current as the last export, so a
+                // master error reads it only when the master's own record of
+                // the file matches the object.
+                if mount.info.is_fs_mode()
+                    && !self.fs_mode_ufs_matches(cv_path, ufs_path, mount).await
+                {
+                    return Err(e);
                 }
                 return Ok(None);
             }
@@ -1564,9 +1616,36 @@ mod tests {
     };
     use curvine_error::{ErrorKind, FsError};
     use curvine_fs_api::{Path, RpcCode};
-    use curvine_model::{AccessMode, MountInfo, WriteType};
+    use curvine_model::{AccessMode, FileStatus, MountInfo, StorageState, WriteType};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+
+    fn status(state: StorageState, len: i64, ufs_mtime: i64, mtime: i64) -> FileStatus {
+        let mut status = FileStatus {
+            len,
+            mtime,
+            ..Default::default()
+        };
+        status.storage_policy.state = state;
+        status.storage_policy.ufs_mtime = ufs_mtime;
+        status
+    }
+
+    // `fs_mode_ufs_matches` reads the bucket after a master error only when this
+    // check passes: exported (state Ufs or Both) and the object still has the
+    // exported length and mtime.
+    #[test]
+    fn fs_mode_bucket_read_after_master_error_needs_the_exported_object() {
+        let object = status(StorageState::Ufs, 10, 0, 500);
+
+        assert!(status(StorageState::Both, 10, 500, 9).ufs_valid(&object));
+        assert!(status(StorageState::Ufs, 10, 500, 9).ufs_valid(&object));
+        // The object was replaced after the export.
+        assert!(!status(StorageState::Both, 10, 400, 9).ufs_valid(&object));
+        assert!(!status(StorageState::Both, 11, 500, 9).ufs_valid(&object));
+        // Written since the export (state Cv): the bucket copy is stale.
+        assert!(!status(StorageState::Cv, 10, 0, 9).ufs_valid(&object));
+    }
 
     #[test]
     fn async_cache_pending_enforces_capacity_and_releases_slots() {
