@@ -541,8 +541,10 @@ impl FsWriterBase {
                     return Err(error);
                 }
                 Err(e) => {
+                    // The master may or may not have dropped the block (the
+                    // reply can be the lost part), so the block stays out of
+                    // the list rather than risk naming a block it dropped.
                     warn!("could not replace block {} of {}: {}", lb.id, self.path, e);
-                    self.file_blocks.add_block(given_back)?;
                     return Err(error);
                 }
             }
