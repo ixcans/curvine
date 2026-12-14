@@ -219,6 +219,10 @@ message RenameRequest {
     required string src = 1;
     required string dst = 2;
     required uint32 flags = 3;
+    // A reload that replaces an exported file: the master commits the rename
+    // only while `dst` is still that file with this bucket mtime, checked under
+    // its namespace lock. Absent for every other rename.
+    optional int64 expect_ufs_mtime = 4;
 }
 
 message RenameResponse {

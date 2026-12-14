@@ -696,11 +696,7 @@ impl MasterReplicationManager {
         Ok(())
     }
 
-    pub fn report_under_replicated_blocks(
-        &self,
-        _worker_id: WorkerId,
-        block_ids: Vec<i64>,
-    ) -> CommonResult<()> {
+    pub fn report_under_replicated_blocks(&self, block_ids: Vec<i64>) -> CommonResult<()> {
         if !self.replication_enabled {
             return Ok(());
         }

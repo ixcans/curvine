@@ -991,6 +991,20 @@ impl MasterFilesystem {
     }
 
     pub fn rename<T: AsRef<str>>(&self, src: T, dst: T, flags: RenameFlags) -> FsResult<bool> {
+        self.rename_guarded(src, dst, flags, None)
+    }
+
+    /// Renames like [`Self::rename`], and when `expect_ufs_mtime` is set commits
+    /// only while `dst` is still the exported file that mtime names
+    /// (`StoragePolicy::is_reloadable_from`). The check runs under the same
+    /// namespace write lock as the rename, so no write can land between them.
+    pub fn rename_guarded<T: AsRef<str>>(
+        &self,
+        src: T,
+        dst: T,
+        flags: RenameFlags,
+        expect_ufs_mtime: Option<i64>,
+    ) -> FsResult<bool> {
         let src = src.as_ref();
         let dst = dst.as_ref();
 
@@ -1031,12 +1045,54 @@ impl MasterFilesystem {
             }
         }
 
+        if let Some(ufs_mtime) = expect_ufs_mtime {
+            Self::check_reloadable_target(&dst_inp, ufs_mtime)?;
+        }
+
         if let Some(del_res) = fs_dir.rename(&src_inp, &dst_inp, flags)? {
             let mut worker_manager = self.worker_manager.write();
             worker_manager.remove_blocks(&del_res);
         }
 
         Ok(true)
+    }
+
+    /// The reload precondition of `rename_guarded`: `dst` must still be the
+    /// exported file a reload read. A file that is gone, changed by a write, or
+    /// replaced by a directory is refused, and the rename changes nothing.
+    fn check_reloadable_target(dst_inp: &InodePath, ufs_mtime: i64) -> FsResult<()> {
+        let reloadable = dst_inp.get_last_inode().is_some_and(|inode| {
+            inode
+                .as_file_ref()
+                .is_ok_and(|file| file.storage_policy.is_reloadable_from(ufs_mtime))
+        });
+        if reloadable {
+            return Ok(());
+        }
+        err_box!(
+            "Reload of {} abandoned: the file changed since the reload was queued",
+            dst_inp.path()
+        )
+    }
+
+    /// Blocks of the closed file at `path` (`inode_id` as in `complete_file`)
+    /// that hold fewer copies than the file asks for.
+    pub fn under_replicated_block_ids(
+        &self,
+        path: &str,
+        inode_id: Option<i64>,
+    ) -> FsResult<Vec<i64>> {
+        let fs_dir = self.fs_dir.read();
+        let inode = Self::resolve_file_inode(&fs_dir, path, inode_id)?;
+        let file = inode.as_file_ref()?;
+        let locations = fs_dir.get_file_locations(file)?;
+        let wanted = file.replicas as usize;
+        Ok(file
+            .blocks
+            .iter()
+            .filter(|meta| locations.get(&meta.id).map_or(0, Vec::len) < wanted)
+            .map(|meta| meta.id)
+            .collect())
     }
 
     pub fn create<T: AsRef<str>>(&self, path: T, create_parent: bool) -> FsResult<FileStatus> {
@@ -2959,9 +3015,7 @@ impl MasterFilesystem {
             return;
         };
         let count = replication_block_ids.len();
-        if let Err(e) =
-            replication_handler.report_under_replicated_blocks(worker_id, replication_block_ids)
-        {
+        if let Err(e) = replication_handler.report_under_replicated_blocks(replication_block_ids) {
             error!(
                 "Errors on reporting under-replicated {} corrupt blocks from worker {}. err: {:?}",
                 count, worker_id, e
@@ -3656,8 +3710,8 @@ impl MasterFilesystem {
                             stale_block_count, worker_id
                         );
                         if let Some(replication_handler) = &replication_handler {
-                            if let Err(e) = replication_handler
-                                .report_under_replicated_blocks(worker_id, stale_block_ids)
+                            if let Err(e) =
+                                replication_handler.report_under_replicated_blocks(stale_block_ids)
                             {
                                 error!(
                                     "Errors on reporting under-replicated {} blocks from full block report reconciliation. err: {:?}",
@@ -5451,6 +5505,115 @@ mod tests {
 
         assert_eq!(del_res.blocks.get(&block_id).map(Vec::len), Some(0));
         assert_eq!(fs.file_status(path).unwrap().len, 0);
+    }
+
+    /// A reload replaces an exported file only while it is still that file. The
+    /// rename checks this itself, under the namespace lock, so a write that lands
+    /// after the reload's own check is refused instead of overwritten.
+    #[test]
+    fn rename_over_unchanged_export_commits_only_while_still_exported() {
+        let fs = test_fs("rename-reload-precondition");
+        let exported = CreateFileOptsBuilder::new()
+            .create_parent(true)
+            .ufs_mtime_len(123, 4096)
+            .build();
+        fs.create_with_opts("/reload/exported", exported, OpenFlags::new_create())
+            .unwrap();
+        let written = CreateFileOptsBuilder::new().create_parent(true).build();
+        fs.create_with_opts("/reload/written", written, OpenFlags::new_create())
+            .unwrap();
+        let temp = CreateFileOptsBuilder::new().create_parent(true).build();
+        fs.create_with_opts("/reload/temp", temp, OpenFlags::new_create())
+            .unwrap();
+
+        // The bucket object changed since the reload read it.
+        assert!(fs
+            .rename_guarded(
+                "/reload/temp",
+                "/reload/exported",
+                RenameFlags::empty(),
+                Some(124)
+            )
+            .is_err());
+        // A client write detached the file from the bucket (state Cv now).
+        assert!(fs
+            .rename_guarded(
+                "/reload/temp",
+                "/reload/written",
+                RenameFlags::empty(),
+                Some(123)
+            )
+            .is_err());
+        // Deleted since the check: a reload does not bring it back.
+        assert!(fs
+            .rename_guarded(
+                "/reload/temp",
+                "/reload/missing",
+                RenameFlags::empty(),
+                Some(123)
+            )
+            .is_err());
+        assert!(fs.file_status("/reload/temp").is_ok());
+        assert!(fs.file_status("/reload/missing").is_err());
+
+        assert!(fs
+            .rename_guarded(
+                "/reload/temp",
+                "/reload/exported",
+                RenameFlags::empty(),
+                Some(123)
+            )
+            .unwrap());
+        assert!(fs.file_status("/reload/temp").is_err());
+        assert!(fs.file_status("/reload/exported").is_ok());
+    }
+
+    /// A close that commits a block with fewer copies than its file asks for
+    /// lists that block for repair; a block with every copy is not listed.
+    #[test]
+    fn under_replicated_block_ids_lists_only_short_blocks() {
+        let fs = test_fs("short-block-repair");
+        for worker_id in [100, 200, 300] {
+            let mut worker = WorkerInfo::default();
+            worker.address.worker_id = worker_id;
+            fs.add_test_worker(worker);
+        }
+        let mut block_ids = Vec::new();
+        for (path, locations) in [("/short.log", vec![100]), ("/full.log", vec![100, 200])] {
+            let opts = CreateFileOptsBuilder::new()
+                .create_parent(true)
+                .replicas(2)
+                .build();
+            fs.create_with_opts(path, opts, OpenFlags::new_create())
+                .unwrap();
+            let block = fs
+                .add_block(
+                    path,
+                    None,
+                    ClientAddress::default(),
+                    vec![],
+                    vec![],
+                    0,
+                    None,
+                )
+                .unwrap();
+            block_ids.push(block.block.id);
+            let mut commit = CommitBlock::from(&LocatedBlock::default());
+            commit.block_id = block.block.id;
+            commit.block_len = 4096;
+            commit.locations = locations.into_iter().map(BlockLocation::with_id).collect();
+            fs.complete_file(path, None, 4096, vec![commit], "", false, None)
+                .unwrap();
+        }
+
+        assert_eq!(
+            fs.under_replicated_block_ids("/short.log", None).unwrap(),
+            vec![block_ids[0]]
+        );
+        assert!(fs
+            .under_replicated_block_ids("/full.log", None)
+            .unwrap()
+            .is_empty());
     }
 
     /// `TtlAction::Delete` file whose single committed block lost its only

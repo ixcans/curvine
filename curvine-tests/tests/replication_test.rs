@@ -131,8 +131,7 @@ fn test_block_replication_e2e() -> CommonResult<()> {
         replica_count(&under_replicated_locations, block_id)
     );
 
-    master_replication_manager
-        .report_under_replicated_blocks(removed_location.worker_id, vec![block_id])?;
+    master_replication_manager.report_under_replicated_blocks(vec![block_id])?;
 
     // Step 4: Wait until replication restores the configured replica count.
     info!("Waiting for replication to complete...");
@@ -278,7 +277,7 @@ fn test_replication_persists_destination_actual_storage_type() -> CommonResult<(
     )])?;
     cluster
         .get_active_master_replication_manager()
-        .report_under_replicated_blocks(removed_source.worker_id, vec![block_id])?;
+        .report_under_replicated_blocks(vec![block_id])?;
 
     let deadline = Instant::now() + REPLICATION_TIMEOUT;
     let replicated_location = loop {
@@ -371,7 +370,7 @@ fn test_replication_with_simulated_worker_failure() -> CommonResult<()> {
         "Simulating under-replication for {} blocks",
         blocks_to_replicate.len()
     );
-    replication_manager.report_under_replicated_blocks(1, blocks_to_replicate)?;
+    replication_manager.report_under_replicated_blocks(blocks_to_replicate)?;
 
     // Wait for replication
     Utils::sleep(8000);
@@ -458,7 +457,7 @@ fn test_replication_honors_source_block_capacity() -> CommonResult<()> {
 
     cluster
         .get_active_master_replication_manager()
-        .report_under_replicated_blocks(removed_location.worker_id, vec![block_id])?;
+        .report_under_replicated_blocks(vec![block_id])?;
 
     let deadline = Instant::now() + REPLICATION_TIMEOUT;
     let final_locations = loop {
@@ -729,7 +728,7 @@ fn replication_recovery_scenario(fail_copy: bool, fail_metadata: bool) -> Common
             BlockLocation::new(loc.worker_id, StorageType::Disk),
         )])?;
     }
-    manager.report_under_replicated_blocks(fa.block_locs[0].locs[1].worker_id, vec![aid])?;
+    manager.report_under_replicated_blocks(vec![aid])?;
     let start = Instant::now();
     loop {
         let executed = |id: &str| runtime.rule(id).unwrap().is_some_and(|r| r.executions > 0);
@@ -747,7 +746,7 @@ fn replication_recovery_scenario(fail_copy: bool, fail_metadata: bool) -> Common
         1,
         "A must still be deficient after its result was dropped"
     );
-    manager.report_under_replicated_blocks(fb.block_locs[0].locs[1].worker_id, vec![bid])?;
+    manager.report_under_replicated_blocks(vec![bid])?;
     let wait = |path: &Path, id| -> CommonResult<()> {
         let start = Instant::now();
         loop {
@@ -953,7 +952,7 @@ mod prepared_target_cleanup {
         };
         remove_destination(&fa, &a)?;
         let manager = cluster.get_active_master_replication_manager();
-        manager.report_under_replicated_blocks(fa.block_locs[0].locs[0].worker_id, vec![aid])?;
+        manager.report_under_replicated_blocks(vec![aid])?;
         wait_for(
             "prepared A must retry reconciliation after losing its response",
             || Ok(runtime.rule(&cleanup_id)?.unwrap().executions >= 2),
@@ -967,7 +966,7 @@ mod prepared_target_cleanup {
         );
         // B only becomes deficient after A is demonstrably waiting for cleanup.
         remove_destination(&fb, &b)?;
-        manager.report_under_replicated_blocks(fb.block_locs[0].locs[0].worker_id, vec![bid])?;
+        manager.report_under_replicated_blocks(vec![bid])?;
         wait_for(
             "B must repair while A still awaits cleanup with concurrency=1",
             || Ok(replica_count(&rt.block_on(get_block_locations(&fs, &b))?, bid) == 2),

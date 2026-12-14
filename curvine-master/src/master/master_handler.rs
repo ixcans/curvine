@@ -701,7 +701,9 @@ impl MasterHandler {
                 "rename flags contain a master-internal bit"
             ));
         }
-        let res = self.fs.rename(&header.src, &header.dst, flags);
+        let res = self
+            .fs
+            .rename_guarded(&header.src, &header.dst, flags, header.expect_ufs_mtime);
         self.set_req_cache(req_id, res)
     }
 
@@ -796,7 +798,8 @@ impl MasterHandler {
         } else {
             req.set_attr_opts.map(ProtoUtils::set_attr_opts_from_pb)
         };
-        self.fs.complete_file_with_opts(
+        let (path, inode_id, close) = (req.path.clone(), req.inode_id, !req.only_flush);
+        let file_blocks = self.fs.complete_file_with_opts(
             req.path,
             req.inode_id,
             req.len,
@@ -808,7 +811,38 @@ impl MasterHandler {
                 set_attr_opts,
                 release_block_id: req.release_block_id,
             },
-        )
+        )?;
+        // A flush leaves the file open, so its last block may still be filled.
+        if close {
+            self.report_short_blocks(&path, inode_id);
+        }
+        Ok(file_blocks)
+    }
+
+    /// A close can commit a block with fewer copies than its file asks for: a
+    /// write allocated while fewer workers could take it (a restart, a loss in
+    /// progress) gets one location, and nothing else repairs it, since the
+    /// loss-driven repair only sees blocks of a worker that was lost. Queue
+    /// those blocks for re-replication now.
+    fn report_short_blocks(&self, path: &str, inode_id: Option<i64>) {
+        let Some(replication) = &self.replication_handler else {
+            return;
+        };
+        match self.fs.under_replicated_block_ids(path, inode_id) {
+            Ok(block_ids) if block_ids.is_empty() => {}
+            Ok(block_ids) => {
+                let count = block_ids.len();
+                if let Err(e) = replication.report_under_replicated_blocks(block_ids) {
+                    log::warn!(
+                        "Errors on reporting {} under-replicated blocks of {}. err: {:?}",
+                        count,
+                        path,
+                        e
+                    );
+                }
+            }
+            Err(e) => log::warn!("Could not read the copies of {} after close: {:?}", path, e),
+        }
     }
 
     pub fn create_files_batch(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {

@@ -221,6 +221,18 @@ impl CurvineFileSystem {
         self.fs_client.rename(src, dst, flags).await
     }
 
+    /// See [`FsClient::rename_over_unchanged_export`].
+    pub async fn rename_over_unchanged_export(
+        &self,
+        src: &Path,
+        dst: &Path,
+        ufs_mtime: i64,
+    ) -> FsResult<bool> {
+        self.fs_client
+            .rename_over_unchanged_export(src, dst, ufs_mtime)
+            .await
+    }
+
     pub async fn delete(&self, path: &Path, recursive: bool) -> FsResult<DeleteResult> {
         self.delete_with_opts(path, recursive, false).await
     }

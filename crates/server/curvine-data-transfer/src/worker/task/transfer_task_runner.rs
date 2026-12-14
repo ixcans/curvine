@@ -23,8 +23,7 @@ use curvine_fs_api::{FileSystem, FsKind, Path, Reader, Writer};
 use curvine_model::transfer_failure_message;
 use curvine_model::{
     CreateFileOpts, CreateFileOptsBuilder, FileAllocOpts, FileBlocks, FileStatus, SetAttrOpts,
-    SetAttrOptsBuilder, StorageState, WorkerTaskProgress, WorkerTaskState,
-    TRANSFER_TEMP_PATH_MARKER,
+    SetAttrOptsBuilder, WorkerTaskProgress, WorkerTaskState, TRANSFER_TEMP_PATH_MARKER,
 };
 use curvine_runtime::common::{LocalTime, TimeSpent};
 use curvine_runtime::runtime::{JoinHandle, RpcRuntime};
@@ -68,7 +67,12 @@ struct CopyStream {
 }
 
 enum CommitTarget {
-    RenameTemp,
+    /// Rename the temp output onto the target. `expect_ufs_mtime` is set when
+    /// the target is an exported file a reload replaces: the master then commits
+    /// the rename only while the target is still that file.
+    RenameTemp {
+        expect_ufs_mtime: Option<i64>,
+    },
     AlreadyCommitted,
 }
 
@@ -578,7 +582,17 @@ impl TransferTaskRunner {
                 .validate_cv_commit_target(&stream.final_path, stream.reader.status(), overwrite)
                 .await?
             {
-                CommitTarget::RenameTemp => {
+                CommitTarget::RenameTemp {
+                    expect_ufs_mtime: Some(ufs_mtime),
+                } => {
+                    self.ensure_not_canceled()?;
+                    self.fs
+                        .rename_over_unchanged_export(temp_path, &stream.final_path, ufs_mtime)
+                        .await?;
+                }
+                CommitTarget::RenameTemp {
+                    expect_ufs_mtime: None,
+                } => {
                     self.ensure_not_canceled()?;
                     self.fs.rename(temp_path, &stream.final_path).await?;
                 }
@@ -598,7 +612,7 @@ impl TransferTaskRunner {
                 .validate_ufs_commit_target(&ufs, &stream.final_path, overwrite)
                 .await?
             {
-                CommitTarget::RenameTemp => {
+                CommitTarget::RenameTemp { .. } => {
                     self.ensure_not_canceled()?;
                     self.mark_ufs_commit_source(&stream.final_path).await?;
                     rename_ufs_output(&ufs, temp_path, &stream.final_path).await?;
@@ -643,10 +657,12 @@ impl TransferTaskRunner {
                 }
             }
             Ok(status) => {
-                self.fence_fs_mode_reload(path, &status, source_status)?;
-                Ok(CommitTarget::RenameTemp)
+                let expect_ufs_mtime = self.fence_fs_mode_reload(path, &status, source_status)?;
+                Ok(CommitTarget::RenameTemp { expect_ufs_mtime })
             }
-            Err(FsError::FileNotFound(_)) => Ok(CommitTarget::RenameTemp),
+            Err(FsError::FileNotFound(_)) => Ok(CommitTarget::RenameTemp {
+                expect_ufs_mtime: None,
+            }),
             Err(err) => Err(err),
         }
     }
@@ -654,38 +670,37 @@ impl TransferTaskRunner {
     /// A load into an fs-mode mount over an existing file is a reload of an
     /// exported file whose cache copy was dropped (state Ufs, UFS mtime kept).
     /// A client write since then made the file state Cv with new blocks, and the
-    /// bucket copy must not replace it. The commit therefore applies only while
-    /// the target is still state Ufs with the mtime of the object just read;
-    /// otherwise it fails and the temp output is discarded.
+    /// bucket copy must not replace it. This early check refuses such a reload
+    /// before the rename; the rename itself carries the same condition to the
+    /// master (`expect_ufs_mtime`), which checks it under its namespace lock, so
+    /// a write landing between this check and the rename is refused too.
     ///
-    /// This runs right before the rename, so a write landing between this check
-    /// and the rename is not fenced: that needs a precondition on the master's
-    /// rename.
+    /// Returns the UFS mtime the rename must still find on the target, or `None`
+    /// when the target is not an exported file being reloaded.
     fn fence_fs_mode_reload(
         &self,
         path: &Path,
         target: &FileStatus,
         source: &FileStatus,
-    ) -> FsResult<()> {
+    ) -> FsResult<Option<i64>> {
         if !self.task.info.job.mount_info.is_fs_mode() {
-            return Ok(());
+            return Ok(None);
         }
         let from_ufs = Path::from_str(&self.task.info.source_path)
             .map(|source_path| !source_path.is_cv())
             .unwrap_or(false);
         if !from_ufs {
-            return Ok(());
+            return Ok(None);
         }
-        let policy = &target.storage_policy;
-        if policy.state == StorageState::Ufs && policy.ufs_mtime == source.mtime {
-            return Ok(());
+        if target.storage_policy.is_reloadable_from(source.mtime) {
+            return Ok(Some(source.mtime));
         }
         err_box!(
             "Reload of {} abandoned: the file changed since the reload was queued \
              (state {:?}, ufs mtime {} vs object mtime {})",
             path.full_path(),
-            policy.state,
-            policy.ufs_mtime,
+            target.storage_policy.state,
+            target.storage_policy.ufs_mtime,
             source.mtime
         )
     }
@@ -723,8 +738,12 @@ impl TransferTaskRunner {
                     Err(FsError::file_exists(path.full_path()))
                 }
             }
-            Ok(_) => Ok(CommitTarget::RenameTemp),
-            Err(FsError::FileNotFound(_)) => Ok(CommitTarget::RenameTemp),
+            Ok(_) => Ok(CommitTarget::RenameTemp {
+                expect_ufs_mtime: None,
+            }),
+            Err(FsError::FileNotFound(_)) => Ok(CommitTarget::RenameTemp {
+                expect_ufs_mtime: None,
+            }),
             Err(err) => Err(err),
         }
     }

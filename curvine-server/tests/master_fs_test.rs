@@ -3190,6 +3190,7 @@ fn rename_retry(handler: &mut MasterHandler) -> CommonResult<()> {
         src: "/rename_retry".to_string(),
         dst: "/rename_retry1".to_string(),
         flags: RenameFlags::empty().value(),
+        expect_ufs_mtime: None,
     };
 
     let f1 = handler.rename0(id, req.clone())?;
@@ -5134,6 +5135,7 @@ fn rename_rejects_master_internal_flags() -> CommonResult<()> {
                 src: "/internal-flag.log".to_string(),
                 dst: "/internal-flag-moved.log".to_string(),
                 flags: RenameFlags::TRASH.value(),
+                expect_ufs_mtime: None,
             },
         )
         .expect_err("client renames must not carry the internal TRASH bit");
@@ -5150,6 +5152,7 @@ fn rename_rejects_master_internal_flags() -> CommonResult<()> {
             src: "/internal-flag.log".to_string(),
             dst: "/internal-flag-moved.log".to_string(),
             flags: RenameFlags::empty().value(),
+            expect_ufs_mtime: None,
         },
     )?;
     assert!(fs.exists("/internal-flag-moved.log")?);

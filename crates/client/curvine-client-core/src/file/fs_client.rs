@@ -498,11 +498,34 @@ impl FsClient {
     }
 
     pub async fn rename(&self, src: &Path, dst: &Path, flags: RenameFlags) -> FsResult<bool> {
+        self.rename_guarded(src, dst, flags, None).await
+    }
+
+    /// Renames `src` over `dst` only while `dst` is still the exported file a
+    /// reload read with `ufs_mtime`; the master refuses otherwise.
+    pub async fn rename_over_unchanged_export(
+        &self,
+        src: &Path,
+        dst: &Path,
+        ufs_mtime: i64,
+    ) -> FsResult<bool> {
+        self.rename_guarded(src, dst, RenameFlags::empty(), Some(ufs_mtime))
+            .await
+    }
+
+    async fn rename_guarded(
+        &self,
+        src: &Path,
+        dst: &Path,
+        flags: RenameFlags,
+        expect_ufs_mtime: Option<i64>,
+    ) -> FsResult<bool> {
         let _mutation_guard = self.mutation_guard([src, dst]);
         let header = RenameRequest {
             src: src.encode(),
             dst: dst.encode(),
             flags: flags.value(),
+            expect_ufs_mtime,
         };
 
         let rep_header: RenameResponse = self.rpc(RpcCode::Rename, header).await?;

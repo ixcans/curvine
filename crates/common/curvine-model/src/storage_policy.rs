@@ -160,6 +160,14 @@ impl StoragePolicy {
         self.state == StorageState::Ufs
     }
 
+    /// Whether a reload that read the bucket object with `ufs_mtime` may replace
+    /// this file: it is still an exported file (state `Ufs`, cache copy dropped)
+    /// with that same mtime. A client write detaches the file to `Cv`, so a
+    /// reload no longer matches it.
+    pub fn is_reloadable_from(&self, ufs_mtime: i64) -> bool {
+        self.ufs_only() && self.ufs_mtime == ufs_mtime
+    }
+
     pub fn cv_only(&self) -> bool {
         self.state == StorageState::Cv
     }

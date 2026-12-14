@@ -35,13 +35,8 @@ impl MasterReplicationHandler {
         Self { manager }
     }
 
-    pub fn report_under_replicated_blocks(
-        &self,
-        worker_id: u32,
-        block_ids: Vec<i64>,
-    ) -> CommonResult<()> {
-        self.manager
-            .report_under_replicated_blocks(worker_id, block_ids)
+    pub fn report_under_replicated_blocks(&self, block_ids: Vec<i64>) -> CommonResult<()> {
+        self.manager.report_under_replicated_blocks(block_ids)
     }
 
     pub fn report_replication_result(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {

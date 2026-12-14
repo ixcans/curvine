@@ -82,7 +82,7 @@ impl HeartbeatChecker {
                 Ok(res) => res,
             };
             let replication_block_num = cleanup.replication_block_ids.len();
-            if let Err(e) = rm.report_under_replicated_blocks(id, cleanup.replication_block_ids) {
+            if let Err(e) = rm.report_under_replicated_blocks(cleanup.replication_block_ids) {
                 error!(
                     "Errors on reporting under-replicated {} blocks. err: {:?}",
                     replication_block_num, e
